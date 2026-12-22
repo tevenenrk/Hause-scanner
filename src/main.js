@@ -46,17 +46,24 @@ async function init() {
   });
 
   bindHome();
-  window.addEventListener('hashchange', route);
-  window.addEventListener('beforeunload', () => state.editor && state.editor.flushSave());
+  window.addEventListener('hashchange', () => route().catch((e) => { console.error(e); toast('Nie udało się otworzyć projektu: ' + e.message, true); }));
+  // gogle i telefony zamykają kartę bez beforeunload — zapisz już przy schowaniu strony
+  const flush = () => { if (state.editor) state.editor.flushSave(); if (xrFlush) xrFlush(); };
+  window.addEventListener('pagehide', flush);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); });
   await route();
   window.hause = { state, toast, startXR };
 }
 
 // ======================= routing =======================
+let routeNo = 0;
 async function route() {
+  const no = ++routeNo;
   const m = location.hash.match(/^#\/p\/(.+)$/);
   if (m) {
+    if (state.editor.project) await state.editor.flushSave(); // ten sam projekt otwierany ponownie musi mieć ostatnie zmiany
     const project = await loadProject(decodeURIComponent(m[1]));
+    if (no !== routeNo) return; // w międzyczasie wybrano co innego
     if (!project) {
       toast('Nie znaleziono projektu.', true);
       location.hash = '#/';
@@ -76,9 +83,10 @@ function showEditor(project) {
 }
 
 async function showHome() {
-  if (state.editor) state.editor.close();
+  const saved = state.editor && state.editor.close();
   $('topbar-project').hidden = true;
   $('home').hidden = false;
+  await saved;
   const list = await listProjects();
   $('project-list').innerHTML = list.length
     ? list.map((p) => `
@@ -141,6 +149,7 @@ function bindHome() {
 
 // ======================= XR =======================
 let xrSaveTimer = null;
+let xrFlush = null; // natychmiastowy zapis oczekujących zmian z gogli
 
 function startXR(mode, editor) {
   if (state.xr) return;
@@ -167,16 +176,24 @@ function startXR(mode, editor) {
     unbounded: !new URLSearchParams(location.search).has('bounded'),
     onSave: (p) => {
       clearTimeout(xrSaveTimer);
-      xrSaveTimer = setTimeout(() => saveProject(p).catch((e) => console.error(e)), 800);
+      xrFlush = () => {
+        clearTimeout(xrSaveTimer);
+        xrFlush = null;
+        saveProject(p).catch((e) => { console.error(e); toast('Błąd zapisu: ' + e.message, true); });
+      };
+      xrSaveTimer = setTimeout(xrFlush, 800);
     },
     onExit: async (p) => {
       state.xr = null;
+      xrFlush = null;
       clearTimeout(xrSaveTimer);
       try { await saveProject(p); } catch (e) { toast('Błąd zapisu: ' + e.message, true); }
       editor.project = p;
       editor.history.commit(p);
       editor.validateSelection();
+      editor.lastPropsKey = null;
       editor.refresh();
+      editor.ensureRefModel();
       editor.frameAll();
       toast('Zakończono sesję MR — zmiany zapisane.');
     },

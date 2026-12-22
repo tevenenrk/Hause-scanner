@@ -6,11 +6,11 @@ import { GLTFExporter } from 'three/addons/GLTFExporter.js';
 import { ApartmentView } from './roomView.js';
 import {
   computeConflicts, computeClearances, snapToWalls, alignRotationToNearestWall, edgeOf, moveEdge, setEdgeLength,
-  splitEdge, removeVertex, projectT, worldToRoom, roomToWorld, roomContainsWorldPoint, polygonCentroid, polygonArea,
+  roomShape, reshapeRoom, splitRoomEdge, removeRoomVertex, projectT, worldToRoom, roomToWorld, roomContainsWorldPoint, polygonCentroid, polygonArea,
   normalizeAngle, rad, deg, localToWorld, worldToLocal, mountOf, attachToWall,
 } from './geometry.js';
 import {
-  History, createFurniture, createOpening, createRoom, findFurniture, snapshotScanned, projectToJSON, projectFromJSON, uid,
+  History, createFurniture, createOpening, createRoom, findFurniture, snapshotScanned, projectToJSON, projectFromJSON, uid, removeOpening, removeRoom, importRooms, duplicateFurniture, resetToScan,
   mergeFurniture, splitFurniture, resizeFurniture, linkDoors, unlinkDoor, addMedia, createCamera, pruneMedia, ensureVariants, switchVariant, createVariant, deleteVariant, activeVariant,
 } from './model.js';
 import { FURNITURE_TYPES, TYPE_KEYS, TEMPLATES, PALETTE, typeName, typeColor } from './labels.js';
@@ -53,6 +53,13 @@ export function loadImageFile(file, maxSize = 1600) {
 
 export function safeName(s) {
   return String(s || 'projekt').replace(/ł/g, 'l').replace(/Ł/g, 'L').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '').toLowerCase() || 'projekt';
+}
+
+/** innerHTML tylko, gdy treść się zmieniła (np. lista zdjęć nie dekoduje obrazów przy każdym ruchu mebla). */
+function setHTML(el, html) {
+  if (el._html === html) return;
+  el._html = html;
+  el.innerHTML = html;
 }
 
 export class Editor {
@@ -99,6 +106,7 @@ export class Editor {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.autoUpdate = false; // cienie liczone po zmianie sceny, nie przy samym obracaniu widoku
     vp.appendChild(this.renderer.domElement);
     this.labelRenderer = new CSS2DRenderer();
     Object.assign(this.labelRenderer.domElement.style, { position: 'absolute', inset: '0', pointerEvents: 'none' });
@@ -150,19 +158,29 @@ export class Editor {
     canvas.addEventListener('pointerdown', (e) => this.onPointerDown(e), { capture: true });
     canvas.addEventListener('pointermove', (e) => this.onPointerMove(e));
     window.addEventListener('pointerup', (e) => this.onPointerUp(e));
+    window.addEventListener('pointercancel', (e) => this.onPointerUp(e, true));
     canvas.addEventListener('dblclick', (e) => this.onDoubleClick(e));
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
     this.running = false;
+    // rysuje tylko, gdy coś się zmieniło — bezczynny edytor nie grzeje komputera ani gogli
     const loop = () => {
       if (!this.running) return;
       requestAnimationFrame(loop);
-      this.activeControls.update();
-      if (this.view3d.refRoot) this.view3d.updateCutaway(this.camera.position);
+      const moved = this.activeControls.update();
+      if (!moved && !this.dirty) return;
+      if (this.view3d.refRoot) { this.view3d.updateCutaway(this.camera.position); this.renderer.shadowMap.needsUpdate = true; }
+      this.dirty = false;
       this.renderer.render(this.scene, this.camera);
       this.labelRenderer.render(this.scene, this.camera);
     };
     this.loop = loop;
+  }
+
+  /** Poproś o narysowanie następnej klatki (razem z cieniami). */
+  invalidate() {
+    this.dirty = true;
+    this.renderer.shadowMap.needsUpdate = true;
   }
 
   get camera() { return this.view === 'top' ? this.ortho : this.persp; }
@@ -173,6 +191,7 @@ export class Editor {
   get activeControls() { return this.view === 'top' ? this.controlsTop : this.controls3d; }
 
   resize() {
+    this.invalidate();
     const vp = this.el.viewport;
     const w = Math.max(1, vp.clientWidth), h = Math.max(1, vp.clientHeight);
     this.renderer.setSize(w, h);
@@ -225,8 +244,13 @@ export class Editor {
 
   // ======================= cykl życia =======================
   open(project, { xrSupported = false, vrSupported = false } = {}) {
+    this.flushSave(); // niezapisane zmiany poprzedniego projektu
+    this.exitMatch();
+    Object.assign(this, { mergePick: null, doorPick: null, guideId: null, refModel: null, refLoading: null, drag: null, down: null, softTimer: null, lastPropsKey: null, showHoles: false });
+    this.extra.clear();
     this.project = project;
     ensureVariants(project);
+    pruneMedia(project);
     this.xrSupported = xrSupported;
     this.vrSupported = vrSupported;
     this.history = new History(project);
@@ -311,8 +335,10 @@ export class Editor {
 
   close() {
     this.running = false;
-    this.flushSave();
+    this.exitMatch();
+    this.flushSoft();
     this.el.root.hidden = true;
+    return this.flushSave();
   }
 
   updateXRButtons() {
@@ -331,7 +357,10 @@ export class Editor {
   /** Wczytuje poprawiony model (GLB) projektu, jeśli jest i nie jest jeszcze wczytany. */
   async ensureRefModel() {
     const p = this.project;
-    if (!hasRefModel(p)) { this.refModel = null; return null; }
+    if (!hasRefModel(p)) {
+      if (this.refModel) { this.refModel = null; this.refresh(); }
+      return null;
+    }
     const id = p.refModel.modelId;
     if (this.refModel && this.refModel.modelId === id) return this.refModel;
     if (this.refLoading && this.refLoading.id === id) return this.refLoading.promise;
@@ -407,8 +436,24 @@ export class Editor {
 
   /** Zatwierdza zmianę: historia + zapis + odświeżenie. */
   commit() {
+    clearTimeout(this.softTimer);
+    this.softTimer = null;
     if (this.history.commit(this.project)) { this.scheduleSave(); if (this.checkResults) this.checkStale = true; }
     this.refresh();
+  }
+
+  /** Seria drobnych zmian (strzałki) = jeden krok „Cofnij”. */
+  softCommit() {
+    clearTimeout(this.softTimer);
+    this.softTimer = setTimeout(() => this.flushSoft(), 500);
+    this.refresh();
+  }
+
+  flushSoft() {
+    if (!this.softTimer) return;
+    clearTimeout(this.softTimer);
+    this.softTimer = null;
+    this.commit();
   }
 
   scheduleSave() {
@@ -423,7 +468,7 @@ export class Editor {
     this.saveTimer = null;
     try {
       await saveProject(this.project);
-      this.el.saveStatus.textContent = 'Zapisano';
+      if (!this.saveTimer) this.el.saveStatus.textContent = 'Zapisano';
     } catch (e) {
       console.error(e);
       this.el.saveStatus.textContent = 'Błąd zapisu!';
@@ -432,20 +477,28 @@ export class Editor {
   }
 
   undo() {
+    this.flushSoft();
     const p = this.history.undo(this.project);
     if (p) this.replaceProject(p);
   }
 
   redo() {
+    this.flushSoft();
     const p = this.history.redo(this.project);
     if (p) this.replaceProject(p);
   }
 
   replaceProject(p) {
+    this.exitMatch();
     this.project = p;
+    this.mergePick = null;
+    this.doorPick = null;
+    this.lastPropsKey = null;
+    this.el.projectName.value = p.name;
     this.validateSelection();
     this.scheduleSave();
     this.refresh();
+    this.ensureRefModel(); // cofnięcie usunięcia / podmiany poprawionego modelu
     if (this.onProjectReplaced) this.onProjectReplaced(p);
   }
 
@@ -569,7 +622,7 @@ export class Editor {
       furniture: 'Kliknij mebel, aby go zaznaczyć, przeciągnij, aby przesunąć. Shift/Ctrl + klik zaznacza kilka (np. do scalenia). R obrót o 15°, strzałki = 1 cm, Del = usuń, H = ukryj. Alt wyłącza przyciąganie.',
       walls: 'Przeciągaj narożniki (kropki), aby poprawić obrys. Kliknij ścianę, aby zmienić jej długość lub przesunąć ją. Drzwi i okna przeciągaj wzdłuż ściany.',
       rooms: 'Przeciągnij pokój, aby ułożyć mieszkanie. Obrót i dokładna pozycja w panelu po prawej.',
-      measure: 'Miarka: kliknij dwa punkty (podłoga, mebel, ściana). Esc czyści pomiary.',
+      measure: 'Miarka: kliknij dwa punkty (podłoga, mebel, ściana). Przeciąganie obraca widok. Esc czyści pomiary.',
     };
     this.el.hint.textContent = hints[mode] || '';
     if (this.project) this.refresh();
@@ -620,6 +673,7 @@ export class Editor {
   }
 
   updateOverlay() {
+    this.invalidate();
     this.clearOverlay();
     if (!this.project) return;
     const handleGeo = new THREE.SphereGeometry(0.07, 16, 12);
@@ -702,6 +756,7 @@ export class Editor {
   // ======================= wskaźnik =======================
   setPointer(e) {
     const r = this.renderer.domElement.getBoundingClientRect();
+    if (this.dirty) { this.scene.updateMatrixWorld(); this.camera.updateMatrixWorld(); } // scena przebudowana, ale jeszcze nienarysowana
     this.pointer = new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
     this.raycaster.setFromCamera(this.pointer, this.camera);
   }
@@ -723,21 +778,13 @@ export class Editor {
   }
 
   onPointerDown(e) {
-    if (e.button !== 0 || !this.project || this.matchCam) return;
+    if (e.button !== 0 || !this.project || this.matchCam || e.isPrimary === false) return;
+    // najpierw zatwierdź wpisywaną wartość — dla mebla, którego dotyczy, a nie dla właśnie klikniętego
+    if (this.el.props.contains(document.activeElement)) document.activeElement.blur();
     this.setPointer(e);
-    this.down = { x: e.clientX, y: e.clientY, moved: false, handled: false };
+    this.down = { id: e.pointerId, tol: e.pointerType === 'mouse' ? 3 : 9, x: e.clientX, y: e.clientY, moved: false, handled: false };
     const mode = this.mode;
-    if (mode === 'measure') {
-      const hit = this.hitObjects(this.view3d.getPickables());
-      const p = hit ? hit.point.clone() : this.floorHit();
-      if (p) {
-        if (this.measure.length % 2 === 0 && this.measure.length >= 6) this.measure = [];
-        this.measure.push(p);
-        this.updateOverlay();
-      }
-      this.stopControls(e);
-      return;
-    }
+    if (mode === 'measure') return; // punkt stawia dopiero klik (onPointerUp) — przeciąganie obraca widok
     if (mode === 'furniture') {
       const hit = this.hitObjects(this.view3d.getPickables(['furniture', 'camera']));
       if (hit && hit.object.userData.kind === 'camera') {
@@ -775,7 +822,7 @@ export class Editor {
       if (h) {
         const { roomId, index } = h.object.userData;
         this.select({ kind: 'vertex', roomId, index });
-        this.drag = { type: 'vertex', roomId, index };
+        this.drag = { type: 'vertex', roomId, index, base: roomShape(this.room(roomId)) };
         this.stopControls(e);
         return;
       }
@@ -834,8 +881,8 @@ export class Editor {
   }
 
   onPointerMove(e) {
-    if (!this.down) return;
-    if (Math.hypot(e.clientX - this.down.x, e.clientY - this.down.y) > 3) this.down.moved = true;
+    if (!this.down || e.pointerId !== this.down.id) return;
+    if (Math.hypot(e.clientX - this.down.x, e.clientY - this.down.y) > this.down.tol) this.down.moved = true;
     if (!this.drag || !this.down.moved) return;
     this.setPointer(e);
     const fp = this.floorHit();
@@ -872,7 +919,7 @@ export class Editor {
           if (Math.abs(p[1] - q[1]) < 0.04) p[1] = q[1];
         }
       }
-      room.outline[d.index] = p;
+      reshapeRoom(room, room.outline.map((q, i) => (i === d.index ? p : q)), d.base);
       d.changed = true;
       this.refresh();
     } else if (d.type === 'opening') {
@@ -888,20 +935,32 @@ export class Editor {
       d.changed = true;
       const g = this.view3d.roomGroups.get(room.id);
       if (g) g.position.set(room.transform.x, 0, room.transform.z);
+      this.invalidate();
       this.renderPropsIfIdle();
     }
   }
 
   liveConflicts(room) {
+    this.invalidate();
     for (const f of room.furniture) this.conflicts.delete(f.id);
     for (const [id, list] of computeConflicts(room)) this.conflicts.set(id, list);
     this.view3d.setOptions({ conflicts: this.conflicts });
     this.view3d.applyHighlights();
   }
 
-  onPointerUp(e) {
-    if (!this.down) return;
-    const wasClick = !this.down.moved && !this.down.handled;
+  addMeasurePoint(e) {
+    this.setPointer(e);
+    const hit = this.hitObjects(this.view3d.getPickables());
+    const p = hit ? hit.point.clone() : this.floorHit();
+    if (!p) return;
+    if (this.measure.length >= 6 && this.measure.length % 2 === 0) this.measure = [];
+    this.measure.push(p);
+    this.updateOverlay();
+  }
+
+  onPointerUp(e, cancelled = false) {
+    if (!this.down || e.pointerId !== this.down.id) return;
+    const wasClick = !cancelled && !this.down.moved && !this.down.handled;
     this.down = null;
     this.activeControls.enabled = true;
     const d = this.drag;
@@ -911,13 +970,18 @@ export class Editor {
       this.commit();
       return;
     }
-    if (wasClick && !d && e.target === this.renderer.domElement && this.mode !== 'measure') {
+    if (wasClick && this.mode === 'measure') {
+      if (e.target === this.renderer.domElement) this.addMeasurePoint(e);
+      return;
+    }
+    if (wasClick && !d && e.target === this.renderer.domElement) {
       // klik w pustą przestrzeń -> odznacz
       if (this.selection) this.select(null);
     }
   }
 
   onDoubleClick(e) {
+    if (!this.project || this.matchCam || this.mode === 'measure') return;
     this.setPointer(e);
     const hit = this.hitObjects(this.view3d.getPickables(['furniture', 'floor']));
     if (hit) this.focusOn(hit.point);
@@ -963,12 +1027,28 @@ export class Editor {
     this.commit();
   }
 
-  nudgeSelected(dx, dz) {
+  /** Przesunięcie strzałkami: „w górę” to zawsze w głąb ekranu, także po obróceniu widoku 3D. */
+  nudgeSelected(sx, sz) {
     const s = this.selected();
-    if (!s || !s.f) return;
-    s.f.x += dx;
-    s.f.z += dz;
-    this.commit();
+    if (!s || !s.room) return false;
+    const kind = this.selection.kind;
+    if (kind === 'opening') {
+      if (!sx) return false;
+      const L = edgeOf(s.room.outline, s.op.edge).length;
+      s.op.offset = Math.max(0, Math.min(Math.max(0, L - s.op.width), s.op.offset + sx));
+      this.softCommit();
+      return true;
+    }
+    const az = this.view === 'top' ? 0 : Math.round(this.controls3d.getAzimuthalAngle() / (Math.PI / 2)) * (Math.PI / 2);
+    const turn = (x, z, a) => [x * Math.cos(a) + z * Math.sin(a), -x * Math.sin(a) + z * Math.cos(a)];
+    const w = turn(sx, sz, az);
+    if (kind === 'room') { s.room.transform.x += w[0]; s.room.transform.z += w[1]; this.softCommit(); return true; }
+    const [dx, dz] = turn(w[0], w[1], -s.room.transform.rot);
+    if (kind === 'furniture') { s.f.x += dx; s.f.z += dz; }
+    else if (kind === 'vertex') reshapeRoom(s.room, s.room.outline.map((p, i) => (i === this.selection.index ? [p[0] + dx, p[1] + dz] : p)));
+    else return false;
+    this.softCommit();
+    return true;
   }
 
   deleteSelected() {
@@ -976,9 +1056,9 @@ export class Editor {
     if (!s) return;
     if (s.kind === 'camera') {
       this.project.cameras = (this.project.cameras || []).filter((c) => c.id !== s.id);
-      pruneMedia(this.project);
       this.selection = null;
       this.commit();
+      this.toast('Usunięto zdjęcie (Ctrl+Z cofa)');
       return;
     }
     if (s.kind === 'furniture') {
@@ -996,16 +1076,15 @@ export class Editor {
       found.room.furniture = found.room.furniture.filter((f) => f.id !== s.id);
       this.toast(`Usunięto „${found.f.name}” (Ctrl+Z cofa)`);
     } else if (s.kind === 'opening') {
-      const room = this.room(s.roomId);
-      room.openings = room.openings.filter((o) => o.id !== s.id);
+      removeOpening(this.project, s.roomId, s.id);
     } else if (s.kind === 'vertex') {
       const room = this.room(s.roomId);
       if (room.outline.length <= 3) return this.toast('Pomieszczenie musi mieć co najmniej 3 narożniki.', true);
-      this.removeVertexFix(room, s.index);
+      removeRoomVertex(room, s.index);
     } else if (s.kind === 'room') {
       const room = this.room(s.roomId);
       if (!confirm(`Usunąć pokój „${room.name}” razem z meblami?`)) return;
-      this.project.rooms = this.project.rooms.filter((r) => r.id !== s.roomId);
+      removeRoom(this.project, s.roomId);
     } else {
       return;
     }
@@ -1013,35 +1092,20 @@ export class Editor {
     this.commit();
   }
 
-  /** Usuwa narożnik i przenumerowuje krawędzie otworów. */
-  removeVertexFix(room, i) {
-    const n = room.outline.length;
-    room.outline = removeVertex(room.outline, i);
-    // krawędzie i-1 oraz i łączą się w jedną (nowy indeks i-1)
-    room.openings = room.openings.filter((o) => {
-      if (o.edge === i || o.edge === (i - 1 + n) % n) {
-        o.edge = (i - 1 + n) % n;
-        if (o.edge >= room.outline.length) o.edge = room.outline.length - 1;
-      } else if (o.edge > i) o.edge -= 1;
-      return true;
-    });
-  }
-
   splitSelectedEdge() {
     const s = this.selection;
     if (!s || s.kind !== 'edge') return;
     const room = this.room(s.roomId);
-    room.outline = splitEdge(room.outline, s.index, 0.5);
-    for (const o of room.openings) if (o.edge > s.index) o.edge += 1;
+    splitRoomEdge(room, s.index);
     this.selection = { kind: 'vertex', roomId: room.id, index: s.index + 1 };
     this.commit();
+    this.toast('Dodano narożnik — przeciągnij go na miejsce.');
   }
 
   duplicateSelected() {
     const s = this.selected();
     if (!s || !s.f) return;
-    const copy = { ...structuredClone(s.f), id: uid('f'), name: s.f.name + ' (kopia)', x: s.f.x + 0.3, z: s.f.z + 0.3, scanned: null };
-    s.room.furniture.push(copy);
+    const copy = duplicateFurniture(s.room, s.f);
     this.selection = { kind: 'furniture', id: copy.id };
     this.commit();
   }
@@ -1065,6 +1129,7 @@ export class Editor {
     let pos = worldToRoom(room, [t.x, t.z]);
     if (!roomContainsWorldPoint(room, [t.x, t.z])) pos = polygonCentroid(room.outline);
     const f = createFurniture({ ...tpl, name: tpl.name || typeName(tpl.type), x: pos[0], z: pos[1], verified: true });
+    if (f.mount === 'wall') { const a = attachToWall(room, f, 20); if (a) Object.assign(f, a); }
     room.furniture.push(f);
     this.selection = { kind: 'furniture', id: f.id };
     if (this.mode !== 'furniture') this.setMode('furniture');
@@ -1142,6 +1207,7 @@ export class Editor {
   }
 
   enterMatch(cam) {
+    this.exitMatch();
     this.matchCam = cam;
     this.matchPrev = { pos: this.persp.position.clone(), target: this.controls3d.target.clone(), fov: this.persp.fov, view: this.view };
     if (this.view !== '3d') this.setView('3d');
@@ -1181,7 +1247,12 @@ export class Editor {
     this.el.matchPhoto.hidden = true;
     this.labelRenderer.domElement.style.display = '';
     this.persp.fov = 50;
-    if (!keepView && prev) { this.persp.position.copy(prev.pos); this.controls3d.target.copy(prev.target); }
+    this.persp.near = 0.05;
+    if (!keepView && prev) {
+      this.persp.position.copy(prev.pos);
+      this.controls3d.target.copy(prev.target);
+      if (prev.view !== this.view) this.setView(prev.view);
+    }
     this.setMode(this.mode);
     this.resize();
     this.refresh();
@@ -1233,14 +1304,7 @@ export class Editor {
 
   async importRoomsFromFile(file) {
     try {
-      const obj = projectFromJSON(JSON.parse(await file.text()));
-      const existing = new Set(this.project.rooms.map((r) => r.id));
-      let n = 0;
-      for (const r of obj.rooms) {
-        if (existing.has(r.id)) r.id = uid('room');
-        this.project.rooms.push(r);
-        n++;
-      }
+      const n = importRooms(this.project, projectFromJSON(JSON.parse(await file.text())));
       this.commit();
       this.frameAll();
       this.toast(`Dołączono pokoje: ${n}. Ułóż je w trybie „Pokoje”.`);
@@ -1416,12 +1480,22 @@ export class Editor {
       this.persp.fov = +e.target.value;
       $('match-fov-val').textContent = `${e.target.value}°`;
       this.persp.updateProjectionMatrix();
+      this.invalidate();
     });
     $('match-save').addEventListener('click', () => this.saveMatch());
     $('match-cancel').addEventListener('click', () => this.exitMatch());
     $('lightbox').addEventListener('click', () => { $('lightbox').hidden = true; });
     $('btn-export-ai').addEventListener('click', () => this.exportAI());
-    this.el.props.addEventListener('change', (e) => this.onPropChange(e));
+    this.el.props.addEventListener('change', (e) => {
+      this.propsChanged = true;
+      const held = this.panelsHeld;
+      this.holdPanels();
+      this.onPropChange(e);
+      if (!held) this.releasePanels(); // inaczej zwolni je puszczenie przycisku myszy
+    });
+    window.addEventListener('pointerdown', (e) => { if (e.target.closest && e.target.closest('.sidebar')) this.holdPanels(); }, { capture: true });
+    for (const ev of ['pointerup', 'pointercancel']) window.addEventListener(ev, () => { if (this.panelsHeld) this.releasePanels(); }, { capture: true });
+    window.addEventListener('blur', () => { if (this.panelsHeld) this.releasePanels(); });
     this.el.props.addEventListener('click', (e) => this.onPropClick(e));
   }
 
@@ -1434,17 +1508,21 @@ export class Editor {
     if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
     const k = e.key;
     const ctrl = e.ctrlKey || e.metaKey;
+    const lightbox = document.getElementById('lightbox');
+    if (!lightbox.hidden) { if (k === 'Escape') lightbox.hidden = true; return; }
+    if (this.matchCam) { if (k === 'Escape') this.exitMatch(); return; }
     if (ctrl && (k === 'z' || k === 'Z')) { e.preventDefault(); if (e.shiftKey) this.redo(); else this.undo(); return; }
     if (ctrl && (k === 'y' || k === 'Y')) { e.preventDefault(); this.redo(); return; }
     if (ctrl && (k === 'd' || k === 'D')) { e.preventDefault(); this.duplicateSelected(); return; }
     if (k === 'Delete' || k === 'Backspace') { e.preventDefault(); this.deleteSelected(); return; }
-    if (k === 'Escape' && this.matchCam) { this.exitMatch(); return; }
-    if (this.matchCam) return;
     if (k === 'Escape') {
+      const menu = document.querySelector('.menu.open');
+      if (menu) { menu.classList.remove('open'); return; }
       if (this.mergePick) { this.mergePick = null; this.setMode('furniture'); return; }
       if (this.doorPick) { this.doorPick = null; this.setMode('walls'); return; }
       this.measure = []; this.select(null); return;
     }
+    if (ctrl || e.altKey) return; // skróty przeglądarki (Ctrl+R, Ctrl+1…)
     if (k === 'r' || k === 'R') { this.rotateSelected((e.shiftKey ? -1 : 1) * rad(15)); return; }
     if (k === 'h' || k === 'H') { const s = this.selected(); if (s && s.f) this.updateFurniture(s.f.id, { hidden: !s.f.hidden }); return; }
     if (k === 'v' || k === 'V') { this.setView(this.view === '3d' ? 'top' : '3d'); return; }
@@ -1455,19 +1533,12 @@ export class Editor {
     const step = e.shiftKey ? 0.1 : 0.01;
     const arrows = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] };
     if (arrows[k]) {
-      const s = this.selected();
-      if (s && s.f) {
-        e.preventDefault();
-        // strzałki w układzie ekranu (widok z góry): przelicz na układ pokoju
-        const room = s.room;
-        const c = Math.cos(-room.transform.rot), sn = Math.sin(-room.transform.rot);
-        const [dx, dz] = arrows[k];
-        this.nudgeSelected(dx * c + dz * sn, -dx * sn + dz * c);
-      }
+      if (this.nudgeSelected(...arrows[k])) e.preventDefault();
     }
   }
 
   renderPropsIfIdle() {
+    if (this.panelsHeld) { this.panelsDirty = true; return; }
     const ae = document.activeElement;
     if (this.el.props.contains(ae) && /^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName)) return;
     this.renderProps();
@@ -1479,7 +1550,7 @@ export class Editor {
       const n = v.id === this.project.activeVariantId ? this.project.rooms.reduce((k, r) => k + r.furniture.length, 0) : Object.values(v.furniture || {}).reduce((k, l) => k + l.length, 0);
       return `<div class="var-item ${v.id === this.project.activeVariantId ? 'active' : ''}" data-varid="${v.id}">${v.id === this.project.activeVariantId ? '●' : '○'} ${esc(v.name)}<span class="meta">${n} mebli</span></div>`;
     }).join('');
-    this.el.variants.innerHTML = `
+    setHTML(this.el.variants, `
       <h3>Wersje układu mebli</h3>
       <p class="hint">Każda wersja to osobne przemeblowanie tego samego mieszkania. Kliknij, aby przełączyć.</p>
       ${items}
@@ -1487,7 +1558,7 @@ export class Editor {
         <button data-var="new" class="primary" title="Kopia bieżącego układu do przemeblowania">＋ Nowa wersja (kopia)</button>
         <button data-var="rename">Zmień nazwę</button>
         <button data-var="del" class="danger" ${vs.length <= 1 ? 'disabled' : ''}>Usuń</button>
-      </div>`;
+      </div>`);
   }
 
   renderCameras() {
@@ -1499,11 +1570,11 @@ export class Editor {
         ${c.mediaId && media[c.mediaId] ? `<img src="${media[c.mediaId].data}" alt="">` : '📷'}<span>${esc(c.name)}<small>${c.source === 'quest-webxr' ? 'z gogli · dokładna pozycja' : c.source === 'quest-video' ? 'z gogli · kąt przybliżony' : 'z komputera · pozycja dopasowana'}</small></span>
       </div>`).join('');
     const furnPhotos = this.project.rooms.reduce((k, r) => k + r.furniture.reduce((m, f) => m + (f.photos || []).length, 0), 0);
-    this.el.cameras.innerHTML = `
+    setHTML(this.el.cameras, `
       <h3>Zdjęcia pomieszczeń (${cams.length})</h3>
       ${items || '<p class="hint">Zrób zdjęcie goglami (Narzędzia → Zdjęcia) albo dodaj je tutaj i dopasuj widok — różowa kamera pokaże na makiecie, skąd je zrobiono.</p>'}
       <div class="btns"><button data-cam-add class="primary">📷 ＋ Zdjęcie pomieszczenia</button></div>
-      <p class="hint">Zdjęcia mebli (${furnPhotos}) dodajesz w panelu mebla. Wszystko trafia do „Plik → Paczka dla AI”.</p>`;
+      <p class="hint">Zdjęcia mebli (${furnPhotos}) dodajesz w panelu mebla. Wszystko trafia do „Plik → Paczka dla AI”.</p>`);
   }
 
   renderSideTabs() {
@@ -1521,7 +1592,23 @@ export class Editor {
     for (const pane of document.querySelectorAll('#sidebar-left .pane')) pane.hidden = pane.dataset.pane !== this.sideTab;
   }
 
+  /**
+   * Panele przerysowują się dopiero po zakończeniu kliknięcia / zmiany pola: podmiana HTML w trakcie
+   * „gubiła” klik w przycisk zaraz po wpisaniu wartości i przechodzenie Tabem do następnego pola.
+   */
+  holdPanels() {
+    this.panelsHeld = true;
+  }
+
+  releasePanels() {
+    setTimeout(() => {
+      this.panelsHeld = false;
+      if (this.panelsDirty && this.project) { this.panelsDirty = false; this.renderPanels(); }
+    }, 0);
+  }
+
   renderPanels() {
+    if (this.panelsHeld) { this.panelsDirty = true; return; }
     this.renderSideTabs();
     if (this.el.check && this.project) this.renderCheck();
     this.renderVariants();
@@ -1530,7 +1617,8 @@ export class Editor {
     this.renderIssues();
     this.renderVerify();
     const ae = document.activeElement;
-    const editing = this.el.props.contains(ae) && /^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName);
+    const editing = !this.propsChanged && this.el.props.contains(ae) && /^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName);
+    this.propsChanged = false;
     if (!editing || !this.lastPropsKey || this.lastPropsKey !== this.propsKey()) this.renderProps();
   }
 
@@ -1558,7 +1646,7 @@ export class Editor {
         ${items || '<div class="item hint">brak mebli</div>'}
       </div>`;
     }).join('');
-    this.el.roomList.innerHTML = `<h3>Pokoje i meble</h3>${html || '<p class="hint">Brak pokoi. Zeskanuj pokój goglami (🥽 Skanuj) albo dodaj pusty pokój (＋ Dodaj → Pusty pokój).</p>'}`;
+    setHTML(this.el.roomList, `<h3>Pokoje i meble</h3>${html || '<p class="hint">Brak pokoi. Zeskanuj pokój goglami (🥽 Skanuj) albo dodaj pusty pokój (＋ Dodaj → Pusty pokój).</p>'}`);
   }
 
   onListClick(e) {
@@ -1593,7 +1681,7 @@ export class Editor {
       const txt = (hard.length ? hard : list).map((c) => c.label).filter((v, i, a) => a.indexOf(v) === i).join(', ');
       rows.push(`<div class="issue ${hard.length ? '' : 'warn'}" data-fid="${f.id}"><b>${esc(f.name)}</b>: ${hard.length ? 'koliduje z' : 'stoi w'} ${esc(txt)}</div>`);
     }
-    this.el.issues.innerHTML = rows.length ? `<h3>Problemy (${rows.length})</h3>${rows.join('')}` : '';
+    setHTML(this.el.issues, rows.length ? `<h3>Problemy (${rows.length})</h3>${rows.join('')}` : '');
   }
 
   // ---- „dopytywanie”: potwierdzanie wykrytych przedmiotów ----
@@ -1809,7 +1897,7 @@ export class Editor {
         <div class="btns">
           <button data-act="addDoor">+ Drzwi tutaj</button>
           <button data-act="addWindow">+ Okno tutaj</button>
-          <button data-act="split" title="Dodaj narożnik w połowie ściany (np. dla wnęki)">✂ Podziel ścianę</button>
+          <button data-act="splitEdge" title="Dodaj narożnik w połowie ściany (np. dla wnęki)">✂ Podziel ścianę</button>
         </div>`;
     } else if (s && s.kind === 'vertex' && sel) {
       const room = sel.room;
@@ -1892,7 +1980,14 @@ export class Editor {
         </div>
         ${this.refModelCard()}`;
     }
+    const ae = document.activeElement;
+    const focus = this.el.props.contains(ae) ? ae.dataset.k : null;
     this.el.props.innerHTML = `<div class="props">${html}</div>`;
+    const back = focus && this.el.props.querySelector(`[data-k="${focus}"]`);
+    if (back) {
+      back.focus({ preventScroll: true });
+      if (back.tagName === 'INPUT' && back.type !== 'checkbox' && back.type !== 'color') back.select();
+    }
   }
 
   refModelCard() {
@@ -2000,15 +2095,15 @@ export class Editor {
     } else if (s.kind === 'edge') {
       if (k === 'edgeLen') {
         const n = m(v);
-        if (n && n > 0.05) sel.room.outline = setEdgeLength(sel.room.outline, s.index, n);
+        if (n && n > 0.05) reshapeRoom(sel.room, setEdgeLength(sel.room.outline, s.index, n));
       }
     } else if (s.kind === 'vertex') {
       const n = m(v);
-      if (n !== null) sel.room.outline[s.index][k === 'vx' ? 0 : 1] = n;
+      if (n !== null) reshapeRoom(sel.room, sel.room.outline.map((p, i) => (i !== s.index ? p : k === 'vx' ? [n, p[1]] : [p[0], n])));
     } else if (s.kind === 'opening') {
       const op = sel.op;
       const n = m(v);
-      if (k === 'opType') { op.type = v; if (v === 'window') { op.swing = 'none'; if (!op.sill) op.sill = 0.85; } else { op.sill = 0; op.swing = 'in'; } }
+      if (k === 'opType') { op.type = v; if (v === 'window') { unlinkDoor(this.project, sel.room.id, op.id); op.swing = 'none'; if (!op.sill) op.sill = 0.85; } else { op.sill = 0; op.swing = 'in'; } }
       else if (k === 'opSwing') op.swing = v;
       else if (n !== null) {
         if (k === 'opOffset') op.offset = Math.max(0, n);
@@ -2016,6 +2111,9 @@ export class Editor {
         if (k === 'opWidth' && n > 0.1) op.width = n;
         if (k === 'opHeight' && n > 0.1) op.height = n;
         if (k === 'opSill') op.sill = Math.max(0, n);
+        const L = edgeOf(sel.room.outline, op.edge).length;
+        op.width = Math.min(op.width, L);
+        op.offset = Math.max(0, Math.min(L - op.width, op.offset));
       }
     } else if (s.kind === 'room') {
       const room = sel.room;
@@ -2045,7 +2143,7 @@ export class Editor {
     const rm = e.target.closest('[data-rmphoto]');
     if (rm) {
       const s0 = this.selected();
-      if (s0 && s0.f) { s0.f.photos = (s0.f.photos || []).filter((id) => id !== rm.dataset.rmphoto); pruneMedia(this.project); this.lastPropsKey = null; this.commit(); }
+      if (s0 && s0.f) { s0.f.photos = (s0.f.photos || []).filter((id) => id !== rm.dataset.rmphoto); this.lastPropsKey = null; this.commit(); }
       return;
     }
     const b = e.target.closest('[data-act]');
@@ -2076,7 +2174,7 @@ export class Editor {
       case 'alignWall': sel.f.rot = alignRotationToNearestWall(sel.room, sel.f); this.commit(); break;
       case 'snapWall': {
         const r = snapToWalls(sel.room, sel.f, 0.3);
-        if (r) { sel.f.x = r.x; sel.f.z = r.z; this.commit(); } else this.toast('Brak równoległej ściany w odległości do 30 cm. Najpierw użyj „Wyrównaj do ściany”.');
+        if (r) { sel.f.x = r.x; sel.f.z = r.z; this.commit(); } else this.toast('Brak równoległej ściany w odległości do 30 cm. Najpierw użyj „Równolegle do ściany”.');
         break;
       }
       case 'dup': this.duplicateSelected(); break;
@@ -2099,15 +2197,11 @@ export class Editor {
         this.controls3d.target.set(...cam.target);
         this.persp.fov = cam.fov;
         this.persp.updateProjectionMatrix();
+        this.invalidate();
         this.toast('Widok z kamery. Obróć myszą, aby wyjść z tego ujęcia.');
         break;
       }
-      case 'camDel':
-        this.project.cameras = (this.project.cameras || []).filter((c) => c.id !== sel.cam.id);
-        pruneMedia(this.project);
-        this.selection = null;
-        this.commit();
-        break;
+      case 'camDel': this.deleteSelected(); break;
       case 'shapeBox': this.applyShapeChoice('box'); break;
       case 'shapeScan': this.applyShapeChoice('scan'); break;
       case 'linkDoor': this.startDoorPick(); break;
@@ -2123,16 +2217,16 @@ export class Editor {
         break;
       }
       case 'clearExtra': this.extra.clear(); this.refresh(); break;
-      case 'resetScan': Object.assign(sel.f, sel.f.scanned); this.commit(); break;
+      case 'resetScan': resetToScan(sel.f); this.commit(); break;
       case 'del': this.deleteSelected(); break;
       case 'edgeShift': {
         const n = parseFloat(document.getElementById('edge-shift').value);
-        if (isFinite(n) && n !== 0) { sel.room.outline = moveEdge(sel.room.outline, s.index, n / 100); this.commit(); }
+        if (isFinite(n) && n !== 0) { reshapeRoom(sel.room, moveEdge(sel.room.outline, s.index, n / 100)); this.commit(); }
         break;
       }
       case 'addDoor': this.addOpening('door'); break;
       case 'addWindow': this.addOpening('window'); break;
-      case 'split': this.splitSelectedEdge(); break;
+      case 'splitEdge': this.splitSelectedEdge(); break;
       case 'roomRot': {
         // obrót wokół środka pokoju
         const room = sel.room;

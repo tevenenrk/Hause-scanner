@@ -68,7 +68,7 @@ export async function loadRefModel(project) {
 
 // ---------- klasyfikacja węzłów ----------
 const plain = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/ł/g, 'l').replace(/Ł/g, 'L').toLowerCase();
-const isFurnitureGroup = (o) => /^(meble|furniture)\b/.test(plain(o.name));
+const isFurnitureGroup = (o) => /^(meble|furniture)([\s_.-]?\d*)?\b/.test(plain(o.name)); // także „Meble_1” (loader numeruje powtórzone nazwy)
 const isWallNode = (o) => /^(sciana|wall)/.test(plain(o.name)) || !!(o.userData && o.userData.out);
 const isCeilingNode = (o) => !!(o.userData && o.userData.ceiling) || /^(sufit|ceiling)/.test(plain(o.name));
 const isFloorNode = (o) => /^(podloga|floor)/.test(plain(o.name));
@@ -165,13 +165,16 @@ export class RefModel {
         ch.matrixAutoUpdate = false;
         ch.matrix.copy(orig);
         ch.userData.refKey = key;
-        ch.traverse((o) => { o.userData.refKey = key; if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+        ch.traverse((o) => { o.userData.refKey = key; if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; o.renderOrder = 1.5; } }); // po czerni za oknami — także półprzezroczyste
         this.pieceList.push({ key, name, obj: ch, orig });
         used.add(ch);
       }
     }
     // pozostałe węzły najwyższego poziomu → części stałe
-    for (const ch of [...top.children]) {
+    // (model z kilkoma pokojami: części każdego pokoju osobno, żeby działały sufit, ściany i przekrój)
+    const isRoom = (o) => !o.isMesh && !isWallNode(o) && o.children.some((c) => isWallNode(c) || isFloorNode(c));
+    const parts = top.children.flatMap((ch) => (isRoom(ch) ? ch.children : [ch]));
+    for (const ch of parts) {
       if (used.has(ch) || isFurnitureGroup(ch)) continue;
       const m = ch.matrixWorld.clone();
       this.statics.add(ch);
@@ -288,11 +291,11 @@ export class RefModel {
     const apply = (mats, op, keepDepth) => {
       for (const m of mats) {
         const b = m.userData.base;
-        m.transparent = op < 1 || b.transparent;
+        const tr = op < 1 || b.transparent;
+        if (m.transparent !== tr) { m.transparent = tr; m.needsUpdate = true; } // nowy shader tylko, gdy trzeba
         m.opacity = op < 1 ? b.opacity * op : b.opacity;
         // meble półprzezroczyste zapisują głębię: widać „ducha” mebla bez jego wnętrza
         m.depthWrite = op < 1 ? keepDepth : b.depthWrite;
-        m.needsUpdate = true;
       }
     };
     apply(this.roomMats, l.room === 'transparent' ? l.roomOpacity : 1, false);
@@ -411,39 +414,51 @@ export class RefModel {
 
   /** Ustawia meble modelu według brył projektu (aktywna wersja układu). */
   sync(project, settings) {
-    const byId = new Map();
-    for (const room of project.rooms) for (const f of room.furniture) byId.set(f.id, { room, f });
+    const byId = new Map(), viaRef = new Map();
+    for (const room of project.rooms) for (const f of room.furniture) {
+      byId.set(f.id, { room, f });
+      // bryła powstała ze scalenia/rozdzielenia: przejmuje meble modelu swoich poprzedniczek
+      for (const rel of f.refs || []) if (!viaRef.has(rel.fid)) viaRef.set(rel.fid, { room, f, rel });
+    }
     this.binding = settings.bind || {};
-    this.byFid = new Map();
+    this.byFid = new Map(); // id bryły -> [{ p, rel }]
+    this.fidOf = new Map(); // klucz mebla z modelu -> id bryły
     for (const p of this.pieceList) {
       const b = this.binding[p.key];
-      const hit = b && byId.get(b.fid);
-      if (b && hit) this.byFid.set(b.fid, p);
-      this.placePiece(p, hit ? hit.room : null, hit ? hit.f : null, b);
+      const hit = b && (byId.get(b.fid) || viaRef.get(b.fid));
+      if (hit) {
+        if (!this.byFid.has(hit.f.id)) this.byFid.set(hit.f.id, []);
+        this.byFid.get(hit.f.id).push({ p, rel: hit.rel });
+        this.fidOf.set(p.key, hit.f.id);
+      }
+      this.placePiece(p, hit, b);
     }
   }
 
-  placePiece(p, room, f, b) {
+  placePiece(p, hit, b) {
     const O = this.offsetMatrix || new THREE.Matrix4();
-    if (!b) { p.obj.visible = true; p.obj.matrix.multiplyMatrices(O, p.orig); p.obj.matrixWorldNeedsUpdate = true; return; }
-    if (!f || f.hidden) { p.obj.visible = false; return; }
+    p.obj.matrixWorldNeedsUpdate = true;
+    if (!b) { p.obj.visible = true; p.obj.matrix.multiplyMatrices(O, p.orig); return; }
+    if (!hit || hit.f.hidden) { p.obj.visible = false; return; }
     p.obj.visible = true;
-    const cur = furnitureApartmentMatrix(room, f);
+    const cur = furnitureApartmentMatrix(hit.room, hit.f);
+    if (hit.rel) cur.multiply(poseMatrix(hit.rel.x, hit.rel.y, hit.rel.z, hit.rel.rot));
     const base = poseMatrix(b.base.x, b.base.y, b.base.z, b.base.rot);
     p.obj.matrix.copy(cur).multiply(base.invert()).multiply(O).multiply(p.orig);
-    p.obj.matrixWorldNeedsUpdate = true;
   }
 
   /** Szybka aktualizacja jednego mebla (podczas przeciągania). */
   updateFor(room, f) {
-    const p = this.byFid && this.byFid.get(f.id);
-    if (p) this.placePiece(p, room, f, this.binding[p.key]);
+    for (const { p, rel } of (this.byFid && this.byFid.get(f.id)) || []) this.placePiece(p, { room, f, rel }, this.binding[p.key]);
   }
+
+  /** Czy bryła ma swój mebel w modelu. */
+  hasPiece(fid) { return !!(this.byFid && this.byFid.has(fid)); }
 
   /** Klucz mebla z modelu podpiętego do bryły (albo null). */
   pieceOf(fid) {
-    const p = this.byFid && this.byFid.get(fid);
-    return p ? p.key : null;
+    const l = this.byFid && this.byFid.get(fid);
+    return l ? l[0].p.key : null;
   }
 
   pieceNames() {
@@ -464,7 +479,7 @@ function makeBox(p) {
 /** Przypina mebel z modelu do konkretnej bryły (ręczna zmiana pary na PC). */
 export function bindPiece(project, refModel, key, fid) {
   const s = refSettings(project);
-  for (const k of Object.keys(s.bind)) if (s.bind[k].fid === fid) delete s.bind[k];
+  for (const k of Object.keys(s.bind)) if (refModel.fidOf.get(k) === fid || s.bind[k].fid === fid) delete s.bind[k];
   if (!key) return;
   let hit = null;
   for (const room of project.rooms) for (const f of room.furniture) if (f.id === fid) hit = { room, f };

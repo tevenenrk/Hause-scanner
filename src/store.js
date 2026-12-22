@@ -2,16 +2,27 @@
 const DB_NAME = 'hause-scanner';
 const STORE = 'projects';
 
+let dbPromise = null; // jedno połączenie na stronę
+
 function openDB() {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, 1);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: 'id' });
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      const drop = () => { dbPromise = null; };
+      db.onclose = drop;
+      db.onversionchange = () => { db.close(); drop(); };
+      resolve(db);
+    };
     req.onerror = () => reject(req.error);
   });
+  dbPromise.catch(() => { dbPromise = null; });
+  return dbPromise;
 }
 
 async function tx(mode, fn) {

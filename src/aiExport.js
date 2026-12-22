@@ -27,6 +27,7 @@ function renderShot(editor, camera, w, h) {
   r.setViewport(0, 0, w, h);
   if (camera.isPerspectiveCamera) camera.aspect = w / h;
   camera.updateProjectionMatrix();
+  r.shadowMap.needsUpdate = true;
   r.render(editor.scene, camera);
   return dataURLToBytes(r.domElement.toDataURL('image/png'));
 }

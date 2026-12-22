@@ -1,7 +1,7 @@
 // Sesja WebXR (immersive-ar) na Meta Quest: skan pokoju ze Space Setup, potwierdzanie mebli
 // i edycja makiety w mieszanej rzeczywistości (skala 1:1, na tle passthrough).
 import * as THREE from 'three';
-import { Panel3D, makeTextSprite } from './ui3d.js';
+import { Panel3D, makeTextSprite, trimSpriteTextures } from './ui3d.js';
 import { LiveSceneOverlay } from './liveOverlay.js';
 import { captureScene, sceneStats, floorPlanes } from './sceneCapture.js';
 import { convertScene, convertAllRooms, roomFrameFromFloor, listFloors, floorAtPoint } from '../scanConvert.js';
@@ -12,10 +12,10 @@ import { ApartmentView } from '../roomView.js';
 import { loadRefModel, hasRefModel, refSettings } from '../refModel.js';
 import {
   computeConflicts, snapToWalls, normalizeAngle, rad, polygonCentroid, alignRotationToNearestWall, worldToRoom, roomToWorld,
-  polygonArea, roomContainsWorldPoint, localToWorld, mountOf, attachToWall, moveEdge, edgeOf,
+  polygonArea, roomContainsWorldPoint, localToWorld, mountOf, attachToWall, moveEdge, edgeOf, roomShape, reshapeRoom,
 } from '../geometry.js';
 import {
-  History, createFurniture, createOpening, findFurniture, uid, mergeFurniture, splitFurniture, resizeFurniture,
+  History, createFurniture, createOpening, findFurniture, duplicateFurniture, resetToScan, removeOpening, unlinkDoor, mergeFurniture, splitFurniture, resizeFurniture,
   ensureVariants, activeVariant, switchVariant, createVariant, deleteVariant, addMedia, createCamera,
 } from '../model.js';
 import { computeClearances } from '../geometry.js';
@@ -70,6 +70,9 @@ function matrixFrom2D(p, y = 0) {
   return new THREE.Matrix4().makeRotationY(p.rot).setPosition(p.x, y, p.z);
 }
 
+const DOLL_MIN = 0.01, DOLL_MAX = 0.5; // skala makiety
+const clampDoll = (v) => Math.min(DOLL_MAX, Math.max(DOLL_MIN, v));
+
 const nextOpacity = (v) => (v < 0.3 ? 0.4 : v < 0.55 ? 0.7 : 0.15);
 
 export class XRApp {
@@ -113,7 +116,13 @@ export class XRApp {
     const sessionPromise = this.isVR
       ? navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'hand-tracking'] })
       : navigator.xr.requestSession('immersive-ar', sessionInit(this.preferUnbounded));
-    return sessionPromise.then((session) => this.onSessionStarted(session));
+    return sessionPromise.then((session) => this.onSessionStarted(session).catch((e) => {
+      // sesja powstała, ale nie udało się jej przygotować: nie zostawiaj użytkownika w pustych goglach
+      this.ended = true;
+      session.end().catch(() => {});
+      if (this.renderer) { this.renderer.setAnimationLoop(null); this.renderer.dispose(); this.renderer.domElement.remove(); }
+      throw e;
+    }));
   }
 
   async onSessionStarted(session) {
@@ -146,12 +155,15 @@ export class XRApp {
     if (this.isVR) {
       // pełny VR: tło, podłoże i siatka zamiast obrazu z kamer
       scene.background = new THREE.Color(0xcfdbe6);
-      const ground = new THREE.Mesh(new THREE.CircleGeometry(60, 48), new THREE.MeshStandardMaterial({ color: 0xb7c2cc, roughness: 1 }));
+      const ground = new THREE.Mesh(new THREE.CircleGeometry(60, 48), new THREE.MeshStandardMaterial({ color: 0xb7c2cc, roughness: 1, depthTest: false, depthWrite: false }));
       ground.rotation.x = -Math.PI / 2;
       ground.position.y = -0.01;
+      ground.renderOrder = -2; // podłoże to tło: nigdy nie zasłania makiety ani podłogi modelu
       scene.add(ground);
       const grid = new THREE.GridHelper(60, 60, 0x8f9aa5, 0xa5afb9);
       grid.position.y = -0.005;
+      grid.renderOrder = -1;
+      Object.assign(grid.material, { depthTest: false, depthWrite: false });
       scene.add(grid);
     }
 
@@ -188,7 +200,10 @@ export class XRApp {
     this.refSpace = renderer.xr.getReferenceSpace();
     session.addEventListener('end', () => this.onSessionEnded());
     this.lastTime = performance.now();
-    renderer.setAnimationLoop((t, frame) => this.onFrame(t, frame));
+    // wyjątek w pętli zatrzymałby ją na stałe (zamrożony obraz w goglach) — łapiemy i rysujemy dalej
+    renderer.setAnimationLoop((t, frame) => {
+      try { this.onFrame(t, frame); } catch (e) { this.onFrameError(e); }
+    });
     if (this.isVR) {
       // gotowy model: start od makiety
       this.aligned = true;
@@ -197,6 +212,24 @@ export class XRApp {
       this.enterDollhouse();
       this.state = 'start';
     }
+    this.updatePanel();
+  }
+
+  onFrameError(e) {
+    if (this.ended) return;
+    if (this.lastError !== e.message) {
+      this.lastError = e.message;
+      console.error(e);
+      this.message = 'Błąd: ' + e.message;
+      this.flash(`Coś poszło nie tak (${e.message}). Zmiany są zapisane — jeśli to się powtarza, wyjdź i wejdź ponownie.`);
+    }
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  /** Krótki komunikat na dole panelu, na każdej stronie; sam znika. */
+  flash(text, ms = 5000) {
+    this.flashMsg = text;
+    this.flashUntil = performance.now() + ms;
     this.updatePanel();
   }
 
@@ -339,6 +372,8 @@ export class XRApp {
     if (liveOn) this.live.update(frame, this.refSpace);
     if (this.state === 'scan' && this.frameCount % 45 === 0) this.updatePanel();
 
+    if (this.flashMsg && now > this.flashUntil) { this.flashMsg = ''; this.updatePanel(); }
+    this.pollButtons();
     this.updateGrab(dt);
     this.updateGuide(now / 1000);
     this.updateRays();
@@ -346,7 +381,29 @@ export class XRApp {
     this.renderer.render(this.scene, this.camera);
   }
 
+  /** Przyciski kontrolera: A/X chowa i przywołuje panel, B/Y cofa ostatnią zmianę. */
+  pollButtons() {
+    for (const c of this.controllers) {
+      const gp = c.visible && c.userData.inputSource && c.userData.inputSource.gamepad;
+      const was = c.userData.pressed || {};
+      const down = (i) => !!(gp && gp.buttons[i] && gp.buttons[i].pressed);
+      const cur = { a: down(4), b: down(5) };
+      c.userData.pressed = cur;
+      if (cur.a && !was.a) {
+        if (this.panel.mesh.visible) this.panel.mesh.visible = false; else this.placePanel(true);
+        this.haptic(c, 0.3, 15);
+      }
+      if (cur.b && !was.b && this.state !== 'scan' && !this.grab && !this.resize && !this.stickEdit) {
+        const ok = this.history.canUndo;
+        if (ok) this.undo();
+        this.flash(ok ? '↶ Cofnięto ostatnią zmianę.' : 'Nie ma czego cofać.', 2500);
+        this.haptic(c, 0.3, 15);
+      }
+    }
+  }
+
   updateRays() {
+    let panelHover = null;
     for (const c of this.controllers) {
       const { line, dot } = c.userData;
       if (!c.visible) { dot.visible = false; c.userData.cursor.visible = false; continue; }
@@ -358,7 +415,7 @@ export class XRApp {
         dist = ph.distance;
         const b = this.panel.buttonAtUV(ph.uv);
         hover = b ? b.id : null;
-        this.panel.setHover(hover);
+        panelHover = panelHover || hover;
         c.userData.overPanel = true;
         // celownik leży na panelu, lekko przed nim, zwrócony jak panel
         cursor.visible = true;
@@ -370,7 +427,7 @@ export class XRApp {
       } else {
         cursor.visible = false;
         c.userData.overPanel = false;
-        const fh = this.state !== 'scan' ? this.furnitureHit(c) : null;
+        const fh = this.state !== 'scan' ? this.rayFrom(c).intersectObjects(this.view.furnitureBoxes(), false)[0] : null;
         if (fh) dist = fh.distance;
         else {
           const fp = this.rayFloor(c);
@@ -383,7 +440,7 @@ export class XRApp {
         dot.position.copy(this.raycaster.ray.at(dist, new THREE.Vector3()));
       }
     }
-    if (!this.controllers.some((c) => c.userData.overPanel)) this.panel.setHover(null);
+    this.panel.setHover(panelHover);
   }
 
   // ======================= panel =======================
@@ -397,7 +454,7 @@ export class XRApp {
     const p = pos.clone().addScaledVector(fwd, 0.6);
     // w makiecie panel z lewej strony, żeby nie zasłaniał miniatury
     if (this.dollhouse) p.add(new THREE.Vector3(fwd.z, 0, -fwd.x).multiplyScalar(0.42));
-    p.y = pos.y - 0.18;
+    p.y = pos.y + 0.02; // górna krawędź panelu
     this.panel.mesh.position.copy(p);
     this.panel.mesh.lookAt(pos.x, p.y + 0.12, pos.z);
     this.panelPlaced = true;
@@ -417,6 +474,7 @@ export class XRApp {
 
   onPanelAction(id) {
     const [cmd, arg] = id.split(':');
+    this.flashMsg = ''; // komunikat dotyczył poprzedniego kroku
     const handlers = {
       saveScan: () => this.saveScan('one'),
       saveAll: () => this.saveScan('all'),
@@ -444,7 +502,7 @@ export class XRApp {
       doll: () => this.enterDollhouse(),
       dollExit: () => this.exitDollhouse(),
       dollRot: () => { this.doll.yaw += rad(parseFloat(arg)); this.applyDollMatrix(); this.refresh(); },
-      dollScale: () => { this.doll.scale = Math.min(0.5, Math.max(0.01, this.doll.scale * parseFloat(arg))); this.applyDollMatrix(); this.refresh(); },
+      dollScale: () => { this.doll.scale = clampDoll(this.doll.scale * parseFloat(arg)); this.applyDollMatrix(); this.refresh(); },
       dollHere: () => { this.placeDollInFront(); this.applyDollMatrix(); this.refresh(); },
       mergeStart: () => { this.mergeReturn = this.state === 'verify' ? 'verify' : null; this.state = 'merge'; this.updatePanel(); },
       more: () => { this.state = 'more'; this.updatePanel(); },
@@ -454,12 +512,20 @@ export class XRApp {
       split: () => { const parts = splitFurniture(this.project, this.selectedId); if (parts.length) { this.selectedId = parts[0].id; this.state = 'edit'; this.commit(); } },
       elev: () => { const s = this.sel(); if (s) { s.f.y = Math.max(0, (s.f.y || 0) + parseFloat(arg) / 100); this.commit(); } },
       nudge: () => this.nudgeSelected(arg),
-      resetScan: () => { const s = this.sel(); if (s && s.f.scanned) { Object.assign(s.f, s.f.scanned); this.commit(); } },
+      resetScan: () => { const s = this.sel(); if (s && s.f.scanned) { resetToScan(s.f); this.commit(); } },
       verified: () => { const s = this.sel(); if (s) { s.f.verified = !s.f.verified; this.commit(); } },
       variants: () => { this.tab = 'versions'; this.state = 'edit'; this.selectedId = null; this.refresh(); },
       varSwitch: () => { switchVariant(this.project, arg); this.selectedId = null; if (this.state !== 'start') this.state = 'edit'; this.commit(); },
       varNew: () => { createVariant(this.project); this.selectedId = null; if (this.state !== 'start') this.state = 'edit'; this.commit(); },
-      varDel: () => { deleteVariant(this.project, this.project.activeVariantId); this.selectedId = null; this.state = 'edit'; this.commit(); },
+      varDel: () => {
+        const name = activeVariant(this.project).name;
+        deleteVariant(this.project, this.project.activeVariantId);
+        this.selectedId = null;
+        this.state = 'edit';
+        this.commit();
+        this.flash(`Usunięto wersję „${name}”. „↶ Cofnij” ją przywraca.`);
+      },
+      page: () => { this.pageNo = (this.pageNo || 0) + (+arg); this.updatePanel(); },
       hidden: () => { this.state = 'hidden'; this.updatePanel(); },
       unhide: () => { const s = findFurniture(this.project, arg); if (s) { s.f.hidden = false; this.selectedId = s.f.id; this.state = 'edit'; this.commit(); } },
       verifyAll: () => this.nextVerify(),
@@ -489,8 +555,8 @@ export class XRApp {
       opMove: () => this.editOpening((op) => { op.offset += parseFloat(arg) / 100; }),
       opPlace: () => this.editOpening((op, e) => { op.offset = arg === 'left' ? 0 : arg === 'right' ? e.length - op.width : (e.length - op.width) / 2; }),
       opSwing: () => this.editOpening((op) => { op.swing = arg; }),
-      opType: () => this.editOpening((op) => { op.type = op.type === 'door' ? 'window' : 'door'; if (op.type === 'window') { op.swing = 'none'; if (!op.sill) op.sill = 0.85; op.height = Math.min(op.height, 1.5); } else { op.sill = 0; op.swing = 'in'; op.height = Math.max(op.height, 2.0); } }),
-      opDel: () => { const r = this.selRoom(); if (r && this.selOpening) { r.openings = r.openings.filter((o) => o.id !== this.selOpening.id); this.selOpening = null; this.commit(); } },
+      opType: () => this.editOpening((op) => { op.type = op.type === 'door' ? 'window' : 'door'; if (op.type === 'window') { unlinkDoor(this.project, this.selRoom().id, op.id); op.swing = 'none'; if (!op.sill) op.sill = 0.85; op.height = Math.min(op.height, 1.5); } else { op.sill = 0; op.swing = 'in'; op.height = Math.max(op.height, 2.0); } }),
+      opDel: () => { const r = this.selRoom(); if (r && this.selOpening) { removeOpening(this.project, r.id, this.selOpening.id); this.selOpening = null; this.commit(); } },
       opDone: () => { this.selOpening = null; this.refresh(); },
       roomHeight: () => { const r = this.selWall && this.project.rooms.find((x) => x.id === this.selWall.roomId); if (r) { r.height = Math.max(1.8, Math.round((r.height + parseFloat(arg) / 100) * 100) / 100); this.commit(); } },
       floorAdj: () => this.adjustFloor(parseFloat(arg) / 100),
@@ -542,11 +608,26 @@ export class XRApp {
       type: () => { this.state = 'type'; this.updatePanel(); },
       setType: () => this.setSelectedType(arg),
     };
-    if (handlers[cmd]) handlers[cmd]();
+    if (!handlers[cmd]) return;
+    try { handlers[cmd](); } catch (e) { console.error(e); this.flash('Nie udało się: ' + e.message); }
   }
 
   updatePanel() {
-    this.panel.setPage(this.buildPage());
+    if (this.pagedState !== this.state) { this.pagedState = this.state; this.pageNo = 0; }
+    const page = this.buildPage();
+    this.panel.setPage(this.flashMsg ? { ...page, notice: this.flashMsg } : page);
+  }
+
+  /** Długa lista po `per` rzędów, z przyciskami stron — panel mieści się w polu widzenia. */
+  pagedRows(rows, per = 7) {
+    if (rows.length <= per + 1) return rows;
+    const n = Math.ceil(rows.length / per);
+    this.pageNo = Math.min(n - 1, Math.max(0, this.pageNo || 0));
+    return [...rows.slice(this.pageNo * per, (this.pageNo + 1) * per), [
+      { id: 'page:-1', label: '◀ Poprzednie', disabled: this.pageNo === 0 },
+      { id: 'pageInfo', label: `${this.pageNo + 1} / ${n}`, disabled: true },
+      { id: 'page:1', label: 'Następne ▶', disabled: this.pageNo === n - 1 },
+    ]];
   }
 
   buildPage() {
@@ -555,11 +636,11 @@ export class XRApp {
       const res = this.checkRes;
       if (!res) return { title: 'Kontrola skanu', lines: ['Brak danych do sprawdzenia.'], rows: [[{ id: 'checkBack', label: '← Wróć' }]] };
       const icon = { error: '✖', warn: '⚠', info: 'ℹ' };
-      const rows = res.issues.slice(0, 8).map((it, i) => [{ id: `issue:${i}`, label: `${icon[it.level]} ${it.text.length > 70 ? it.text.slice(0, 68) + '…' : it.text}`, style: it.level === 'error' ? 'danger' : it.level === 'warn' ? 'active' : 'muted' }]);
+      const rows = this.pagedRows(res.issues.map((it, i) => [{ id: `issue:${i}`, label: `${icon[it.level]} ${it.text.length > 70 ? it.text.slice(0, 68) + '…' : it.text}`, style: it.level === 'error' ? 'danger' : it.level === 'warn' ? 'active' : 'muted' }]));
       rows.push([{ id: 'checkBack', label: '← Wróć', style: 'primary' }]);
       return {
         title: `Kontrola skanu${this.checkRoomRef ? ' — ' + this.checkRoomRef.name : ''}`,
-        lines: [verdictText(res), res.issues.length > 8 ? `Pokazano 8 z ${res.issues.length} uwag (pełna lista na PC).` : 'Kliknij uwagę o meblu, żeby go wskazać.'],
+        lines: [verdictText(res), 'Kliknij uwagę, żeby wskazać mebel albo ścianę.'],
         rows,
       };
     }
@@ -647,6 +728,9 @@ export class XRApp {
         ],
       };
     }
+    // przed stroną mebla: „📷 Zdjęcie” przy zaznaczonym meblu też ma pokazać stronę zdjęć
+    if (st === 'photo') return this.buildPhotoPage();
+    if (st === 'start') return this.buildStartPage();
     const found = this.selectedId && findFurniture(this.project, this.selectedId);
     if (st === 'merge' && found) {
       return {
@@ -698,13 +782,14 @@ export class XRApp {
     if (st === 'hidden') {
       const hidden = [];
       for (const r of this.project.rooms) for (const f of r.furniture) if (f.hidden) hidden.push(f);
-      const rows = [];
-      for (let i = 0; i < hidden.length; i += 2) rows.push(hidden.slice(i, i + 2).map((f) => ({ id: `unhide:${f.id}`, label: `Pokaż: ${f.name}` })));
+      const list = [];
+      for (let i = 0; i < hidden.length; i += 2) list.push(hidden.slice(i, i + 2).map((f) => ({ id: `unhide:${f.id}`, label: `Pokaż: ${f.name}` })));
+      const rows = this.pagedRows(list);
       rows.push([{ id: 'back', label: '← Wróć', style: 'muted' }]);
       return { title: `Ukryte meble (${hidden.length})`, lines: hidden.length ? [] : ['Brak ukrytych mebli.'], rows };
     }
     if (st === 'rooms') {
-      const rows = this.project.rooms.map((r) => [{ id: `goRoom:${r.id}`, label: `${r.name} (${Math.abs(polygonArea(r.outline)).toFixed(1)} m²)` }]);
+      const rows = this.pagedRows(this.project.rooms.map((r) => [{ id: `goRoom:${r.id}`, label: `${r.name} (${Math.abs(polygonArea(r.outline)).toFixed(1)} m²)` }]));
       rows.push([{ id: 'back', label: '← Wróć', style: 'muted' }]);
       return { title: 'Przejdź do pokoju', lines: [], rows };
     }
@@ -739,8 +824,6 @@ export class XRApp {
         ],
       };
     }
-    if (st === 'photo') return this.buildPhotoPage();
-    if (st === 'start') return this.buildStartPage();
     if (this.selOpening && this.tab === 'walls') return this.buildOpeningPage();
     if (this.selWall && this.tab === 'walls') return this.buildWallPage();
     return this.buildTabPage();
@@ -784,6 +867,8 @@ export class XRApp {
   chooseMode(mode) {
     this.state = 'edit';
     this.tab = 'furniture';
+    this.selWall = null;
+    this.selOpening = null;
     if (mode === 'doll') { if (!this.dollhouse) this.enterDollhouse(); else this.refresh(); return; }
     if (mode === 'walk') {
       if (this.project.rooms.length > 1) { this.state = 'rooms'; this.updatePanel(); return; }
@@ -820,12 +905,13 @@ export class XRApp {
         rows.push([{ id: 'dollRot:45', label: '⟲ 45°' }, { id: 'dollRot:-45', label: '⟳ 45°' }, { id: 'dollScale:0.8', label: '− Mniejsza' }, { id: 'dollScale:1.25', label: '+ Większa' }]);
         rows.push([{ id: 'dollHere', label: 'Ustaw przed sobą' }]);
       } else if (this.walking) {
-        lines.push('Lewa gałka: chodzenie. Prawa: w bok obrót o 30°, do przodu celowanie teleportem (puść, aby się przenieść).');
+        lines.push('Lewa gałka: chodzenie (wciśnięta: szybciej). Prawa: w bok obrót o 30°, do przodu celowanie teleportem (puść, aby się przenieść).');
         rows.push([{ id: 'rooms', label: 'Przejdź do pokoju ▸' }, { id: 'floorAdj:-5', label: 'Podłoga niżej 5 cm' }, { id: 'floorAdj:5', label: 'Podłoga wyżej 5 cm' }]);
       } else {
         lines.push(this.alignInfo || 'Model leży na prawdziwych pokojach. Jeśli jest przesunięty, użyj „Wyrównaj model”.');
         rows.push([{ id: 'align', label: '⌖ Wyrównaj model' }]);
       }
+      lines.push('Przycisk A lub X chowa i przywołuje panel, B lub Y cofa ostatnią zmianę.');
     } else if (tab === 'furniture') {
       title = 'Meble';
       lines.push('Chwyć mebel spustem (lub szczypnięciem) i prowadź promieniem. Gałka przód/tył: dalej/bliżej, w bok: obrót. Kliknij mebel, żeby zmienić typ, wymiary, kolor.');
@@ -874,7 +960,7 @@ export class XRApp {
       rows.push(...this.variantRows(3));
       rows.push([{ id: 'varNew', label: '+ Nowa wersja (kopia bieżącej)', style: 'primary' }, { id: 'varDel', label: 'Usuń bieżącą', style: 'danger', disabled: ensureVariants(this.project).length <= 1 }]);
     }
-    return { title, lines, rows: [tabRow, ...rows, bottom] };
+    return { top: tabRow, title, lines, rows: [...rows, bottom] };
   }
 
   /** Kamery zdjęć do pokazania — bez tych tuż przy głowie (zasłaniałyby widok zaraz po zrobieniu zdjęcia). */
@@ -1014,7 +1100,7 @@ export class XRApp {
   moveSelectedWall(offset) {
     const r = this.selWall && this.project.rooms.find((x) => x.id === this.selWall.roomId);
     if (!r) return;
-    r.outline = moveEdge(r.outline, this.selWall.index, offset);
+    reshapeRoom(r, moveEdge(r.outline, this.selWall.index, offset));
     this.commit();
   }
 
@@ -1048,6 +1134,8 @@ export class XRApp {
     const e = edgeOf(r.outline, op.edge);
     fn(op, e);
     op.width = Math.min(op.width, e.length);
+    op.sill = Math.min(op.sill || 0, r.height - 0.3);
+    op.height = Math.min(op.height, r.height - op.sill);
     op.offset = Math.max(0, Math.min(e.length - op.width, Math.round(op.offset * 1000) / 1000));
     this.commit();
   }
@@ -1108,11 +1196,11 @@ export class XRApp {
         const head = this.head ? new THREE.Vector3().setFromMatrixPosition(this.head) : new THREE.Vector3();
         // „dalej od użytkownika” = w stronę, w którą ściana leży względem głowy
         const away = midW.sub(head).setY(0).dot(out) >= 0 ? 1 : -1;
-        this.wallStick = { outline0: r.outline.map((p) => [p[0], p[1]]), index: this.selWall.index, offset: 0, away };
+        this.wallStick = { base: roomShape(r), index: this.selWall.index, offset: 0, away };
       }
       const w = this.wallStick;
       w.offset += -resp(sy) * dt * 0.3 * w.away;
-      r.outline = moveEdge(w.outline0, w.index, Math.round(w.offset * 200) / 200);
+      reshapeRoom(r, moveEdge(w.base.outline, w.index, Math.round(w.offset * 200) / 200), w.base);
       this.stickEdit = true;
       if (this.frameCount % 3 === 0) { this.view.setOptions({ conflicts: this.allConflicts() }); this.view.rebuild(this.project); }
       if (this.frameCount % 10 === 0) this.updatePanel();
@@ -1123,44 +1211,6 @@ export class XRApp {
       this.wallStick = null;
       this.commit();
     }
-  }
-
-  startWallDrag(c, hit) {
-    const { roomId, index } = hit.object.userData;
-    const room = this.project.rooms.find((x) => x.id === roomId);
-    if (!room) return;
-    this.selWall = { roomId, index };
-    const e = edgeOf(room.outline, index);
-    const rot = room.transform.rot || 0;
-    const ox = -e.inward[0], oz = -e.inward[1];
-    const ax = ox * Math.cos(rot) + oz * Math.sin(rot), az = -ox * Math.sin(rot) + oz * Math.cos(rot);
-    const dir = new THREE.Vector3(ax, 0, az).transformDirection(this.root.matrix);
-    const scale = new THREE.Vector3().setFromMatrixScale(this.root.matrix).x;
-    this.wallDrag = { c, roomId, index, outline0: room.outline.map((p) => [p[0], p[1]]), origin: hit.point.clone(), dir, scale, changed: false };
-    this.haptic(c, 0.4, 20);
-    this.refresh();
-  }
-
-  updateWallDrag() {
-    const d = this.wallDrag;
-    const room = this.project.rooms.find((x) => x.id === d.roomId);
-    if (!room) { this.wallDrag = null; return; }
-    const rc = this.rayFrom(d.c);
-    const o = rc.ray.origin, dr = rc.ray.direction, u = d.dir;
-    const w0 = d.origin.clone().sub(o);
-    const b = u.dot(dr), dd = u.dot(w0), e = dr.dot(w0);
-    const den = 1 - b * b;
-    if (den < 1e-4) return;
-    const off = Math.round((((b * e - dd) / den) / d.scale) * 100) / 100;
-    if (Math.abs(off - (d.last || 0)) < 0.005) return;
-    d.last = off;
-    room.outline = moveEdge(d.outline0, d.index, off);
-    d.changed = true;
-    if (this.frameCount % 2 === 0) {
-      this.view.setOptions({ conflicts: this.allConflicts() });
-      this.view.rebuild(this.project);
-    }
-    if (this.frameCount % 10 === 0) this.updatePanel();
   }
 
   // ======================= skan =======================
@@ -1446,6 +1496,8 @@ export class XRApp {
     this.placeDollInFront();
     this.dollhouse = true;
     this.walking = false;
+    this.teleportAim = null;
+    if (this.teleMarker) this.teleMarker.visible = false;
     this.selectedId = null;
     this.state = 'edit';
     this.view.mode = 'editor';
@@ -1514,16 +1566,18 @@ export class XRApp {
       if (!src || !src.gamepad || (this.grab && this.grab.c === c)) continue;
       const sx = this.stickX(c), sy = this.stickY(c);
       if (src.handedness === 'left' && (sx || sy)) {
-        const v = fwd.clone().multiplyScalar(-sy).addScaledVector(right, sx).multiplyScalar(1.4 * dt);
+        const run = src.gamepad.buttons[3] && src.gamepad.buttons[3].pressed;
+        const v = fwd.clone().multiplyScalar(-sy).addScaledVector(right, sx).multiplyScalar((run ? 3 : 1.4) * dt);
         // użytkownik idzie do przodu = świat przesuwa się do tyłu
         this.walkRoot.premultiply(new THREE.Matrix4().makeTranslation(-v.x, 0, -v.z));
         changed = true;
       } else if (src.handedness === 'right' && sy < -0.6) {
         // celowanie teleportem
-        this.teleportAim = this.rayFloor(c);
+        const aim = this.rayFloor(c);
+        this.teleportAim = aim && Math.hypot(aim.x - headPos.x, aim.z - headPos.z) < 15 ? aim : null; // znacznik tylko tam, dokąd da się przenieść
       } else if (src.handedness === 'right' && this.teleportAim && Math.abs(sy) < 0.25) {
         const d = this.teleportAim.clone().sub(headPos);
-        if (Math.hypot(d.x, d.z) < 15) this.walkRoot.premultiply(new THREE.Matrix4().makeTranslation(-d.x, 0, -d.z));
+        this.walkRoot.premultiply(new THREE.Matrix4().makeTranslation(-d.x, 0, -d.z));
         this.teleportAim = null;
         changed = true;
       } else if (src.handedness === 'right' && Math.abs(sx) > 0.6 && Math.abs(sy) < 0.5 && this.turnCooldown === 0) {
@@ -1571,7 +1625,7 @@ export class XRApp {
   /** Przesunięcie modelu w kierunku względem użytkownika. */
   alignMove(arg) {
     const r = this.anchorRoom();
-    if (!r || !this.head) return;
+    if (!r || !this.head || !this.anchorFrame) return;
     const step = arg.endsWith('5') ? 0.05 : 0.01;
     const fwd = new THREE.Vector3(0, 0, -1).transformDirection(this.head).setY(0).normalize();
     const right = new THREE.Vector3(-fwd.z, 0, fwd.x);
@@ -1583,6 +1637,7 @@ export class XRApp {
   /** Przesuwa model o wektor w świecie (przelicza na korektę w układzie podłogi). */
   alignTranslateWorld(v) {
     const r = this.anchorRoom();
+    if (!r || !this.anchorFrame) return; // model jeszcze niedopasowany do pokoju
     const F = new THREE.Matrix4().fromArray(this.anchorFrame);
     const rotF = new THREE.Matrix4().extractRotation(F).invert();
     const local = v.clone().applyMatrix4(rotF);
@@ -1615,7 +1670,7 @@ export class XRApp {
     const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.16, 12), mat);
     shaft.position.y = 0.2;
     arrow.add(head, shaft);
-    arrow.traverse((o) => { o.renderOrder = 50; });
+    for (const o of [head, shaft]) o.renderOrder = 50; // nie na grupie: grupa z kolejnością rysowałaby się na panelu
     const lineGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 1, 0)]);
     const line = new THREE.Line(lineGeo, new THREE.LineDashedMaterial({ color: 0xffd400, dashSize: 0.04, gapSize: 0.03, depthTest: false, transparent: true, opacity: 0.8 }));
     line.renderOrder = 50;
@@ -1646,7 +1701,7 @@ export class XRApp {
     g.arrow.scale.setScalar(k);
     g.arrow.position.copy(top).add(new THREE.Vector3(0, (0.03 + 0.04 * (1 + Math.sin(t * 5))) * k, 0));
     // linia od dolnej krawędzi panelu do strzałki
-    const p0 = new THREE.Vector3(0, -0.5, 0).applyMatrix4(this.panel.mesh.matrixWorld);
+    const p0 = new THREE.Vector3(0, -1, 0).applyMatrix4(this.panel.mesh.matrixWorld);
     const pos = g.line.geometry.attributes.position;
     pos.setXYZ(0, p0.x, p0.y, p0.z);
     pos.setXYZ(1, g.arrow.position.x, g.arrow.position.y + 0.3 * k, g.arrow.position.z);
@@ -1704,15 +1759,23 @@ export class XRApp {
   gotoIssue(i) {
     const it = this.checkRes && this.checkRes.issues[i];
     if (!it) return;
+    if (this.checkReturn === 'scan') { this.flash('Najpierw zapisz skan — potem poprawisz to tutaj albo na PC.'); return; }
     if (it.fid && findFurniture(this.project, it.fid)) {
       this.selectedId = it.fid;
       this.guideId = it.fid; // strzałka wskaże mebel
       this.state = 'edit';
+      this.holesGroup.clear();
       this.refresh();
-    } else if (it.edge !== undefined) {
-      this.message = 'Ściany i otwory poprawisz najdokładniej na PC (tryb „Ściany”).';
-      this.updatePanel();
-    }
+    } else if (it.edge !== undefined && this.checkRoomRef && it.edge < this.checkRoomRef.outline.length) {
+      this.tab = 'walls';
+      this.state = 'edit';
+      this.selectedId = null;
+      this.selOpening = null;
+      this.selWall = { roomId: this.checkRoomRef.id, index: it.edge };
+      this.holesGroup.clear();
+      this.refresh();
+      this.flash('Podświetlona ściana to ta z uwagi. Gałka przód/tył ją przesuwa.');
+    } else this.flash('Niezeskanowane miejsca pokazują czerwone kafelki na podłodze.');
   }
 
   // ======================= wygląd =======================
@@ -1819,8 +1882,9 @@ export class XRApp {
       return;
     }
     if (this.state === 'scan') return;
+    if (this.state === 'start') { this.startDollGrab(c); return; } // ekran startowy: meble jeszcze nieruchome
     if (this.state === 'align') {
-      const fp = this.rayFloor(c);
+      const fp = this.anchorFrame && this.rayFloor(c);
       if (fp) this.alignDrag = { c, last: fp };
       return;
     }
@@ -1885,7 +1949,7 @@ export class XRApp {
         return;
       }
       this.selectedId = id;
-      if (this.state === 'type' || this.state === 'add') this.state = 'edit';
+      if (!['edit', 'more', 'colors'].includes(this.state)) this.state = 'edit';
       // chwyt „na kiju”: mebel trzyma się końca promienia; gałka przód/tył = dalej/bliżej
       const cp = this.ctrlPos(c);
       const hit = fh.point.clone();
@@ -1905,11 +1969,6 @@ export class XRApp {
 
   onSelectEnd(c) {
     this.endDollGrab(c);
-    if (this.wallDrag && this.wallDrag.c === c) {
-      const changed = this.wallDrag.changed;
-      this.wallDrag = null;
-      if (changed) this.commit(); else this.refresh();
-    }
     if (this.resize && this.resize.c === c) {
       const changed = this.resize.changed;
       this.resize = null;
@@ -1996,7 +2055,7 @@ export class XRApp {
       const mid = a.clone().add(b).multiplyScalar(0.5);
       const k = Math.max(0.02, a.distanceTo(b)) / B.dist;
       const dyaw = Math.atan2(-(b.z - a.z), b.x - a.x) - B.ang;
-      this.doll.scale = Math.min(0.6, Math.max(0.01, B.scale * k));
+      this.doll.scale = clampDoll(B.scale * k);
       const kk = this.doll.scale / B.scale;
       this.doll.yaw = B.yaw + dyaw;
       this.doll.pos = mid.clone().add(B.pos.clone().sub(B.mid).applyAxisAngle(Y, dyaw).multiplyScalar(kk));
@@ -2013,7 +2072,7 @@ export class XRApp {
       if (!c.visible) continue;
       const sx = this.stickX(c), sy = this.stickY(c);
       if (sx) { this.doll.yaw -= sx * dt * 1.5; changed = true; }
-      if (sy) { this.doll.scale = Math.min(0.5, Math.max(0.01, this.doll.scale * (1 - sy * dt * 0.8))); changed = true; }
+      if (sy) { this.doll.scale = clampDoll(this.doll.scale * (1 - sy * dt * 0.8)); changed = true; }
     }
     if (changed) {
       this.applyDollMatrix();
@@ -2023,7 +2082,6 @@ export class XRApp {
 
   updateGrab(dt) {
     if (this.resize) { this.updateResize(); return; }
-    if (this.wallDrag) { this.updateWallDrag(); return; }
     if (this.state === 'edit' && this.tab === 'walls' && (this.selWall || this.selOpening)) { this.updateWallStick(dt); return; }
     if (this.dollhouse) this.updateDollhouse(dt);
     else this.updateLocomotion(dt);
@@ -2037,8 +2095,8 @@ export class XRApp {
         this.alignDrag.last = fp;
       }
       const sx = this.stickX(c);
-      if (sx) {
-        const r = this.anchorRoom();
+      const r = this.anchorRoom();
+      if (sx && r && r.xrAlign) {
         const a = r.xrAlign;
         const cc = polygonCentroid(r.outline);
         const before = roomToWorld({ transform: a }, cc);
@@ -2097,7 +2155,12 @@ export class XRApp {
         this.view.setOptions({ conflicts: this.allConflicts() });
         this.view.applyHighlights();
       }
-      this.updateSelectionLabel();
+      // etykieta jedzie z meblem co klatkę, a wolne odległości przeliczamy rzadziej
+      if (this.frameCount % 4 === 0 || !this.selLabel) this.updateSelectionLabel();
+      else {
+        const w = roomToWorld(room, [f.x, f.z]);
+        this.selLabel.position.set(w[0], (f.y || 0) + f.h + this.selLabel.userData.dy, w[1]);
+      }
     }
   }
 
@@ -2142,6 +2205,7 @@ export class XRApp {
     if (!s) return;
     const r = snapToWalls(s.room, s.f, 0.3);
     if (r) { s.f.x = r.x; s.f.z = r.z; this.commit(); }
+    else this.flash('Brak równoległej ściany bliżej niż 30 cm. Użyj „∥ do ściany” albo przysuń mebel.');
   }
 
   alignSelectedToWall() {
@@ -2158,6 +2222,7 @@ export class XRApp {
     this.selectedId = null;
     this.state = 'edit';
     this.commit();
+    this.flash(`Ukryto: ${s.f.name}. Przywrócisz w zakładce Meble → Ukryte.`);
   }
 
   deleteSelected() {
@@ -2167,13 +2232,13 @@ export class XRApp {
     this.selectedId = null;
     this.state = 'edit';
     this.commit();
+    this.flash(`Usunięto: ${s.f.name}. „↶ Cofnij” (B/Y) przywraca.`);
   }
 
   duplicateSelected() {
     const s = this.sel();
     if (!s) return;
-    const copy = { ...structuredClone(s.f), id: uid('f'), name: s.f.name + ' (kopia)', x: s.f.x + 0.3, z: s.f.z + 0.3, scanned: null };
-    s.room.furniture.push(copy);
+    const copy = duplicateFurniture(s.room, s.f);
     this.selectedId = copy.id;
     this.commit();
   }
@@ -2219,13 +2284,16 @@ export class XRApp {
   }
 
   addTemplate(tpl) {
-    const room = this.anchorRoom() || this.project.rooms[0];
-    if (!room || !this.head) return;
+    if (!this.project.rooms.length || !this.head) return;
     const pos = new THREE.Vector3().setFromMatrixPosition(this.head);
     const fwd = new THREE.Vector3(0, 0, -1).transformDirection(this.head).setY(0).normalize();
-    const p = pos.clone().addScaledVector(fwd, 1.2);
-    const local = this.dollhouse ? polygonCentroid(room.outline) : worldToRoom(room, this.worldToApartment(p));
+    const w = this.worldToApartment(pos.clone().addScaledVector(fwd, 1.2));
+    // pokój, w którym leży punkt przed Tobą; na makiecie albo poza pokojami — środek bieżącego
+    const here = this.dollhouse ? null : this.project.rooms.find((r) => roomContainsWorldPoint(r, w));
+    const room = here || this.anchorRoom() || this.project.rooms[0];
+    const local = here ? worldToRoom(room, w) : polygonCentroid(room.outline);
     const f = createFurniture({ ...tpl, name: tpl.name || typeName(tpl.type), x: local[0], z: local[1], verified: true });
+    if (f.mount === 'wall') { const a = attachToWall(room, f, 20); if (a) Object.assign(f, a); }
     room.furniture.push(f);
     this.selectedId = f.id;
     this.state = 'edit';
@@ -2303,6 +2371,9 @@ export class XRApp {
     // zachowujemy tę samą referencję obiektu projektu (używaną poza sesją XR)
     Object.keys(this.project).forEach((k) => delete this.project[k]);
     Object.assign(this.project, p);
+    if (!this.selOp()) this.selOpening = null;
+    const wr = this.selRoom();
+    if (!wr || (this.selWall && this.selWall.index >= wr.outline.length)) this.selWall = null;
     if (this.selectedId && !findFurniture(this.project, this.selectedId)) { this.selectedId = null; if (this.state !== 'align') this.state = 'edit'; }
     this.dirty = true;
     if (this.onSave) this.onSave(this.project);
@@ -2330,22 +2401,25 @@ export class XRApp {
 
   updateSelectionLabel() {
     for (const ch of [...this.labels.children]) {
-      if (ch.material.map) ch.material.map.dispose();
-      ch.material.dispose();
+      ch.material.dispose(); // tekstury napisów są współdzielone (trimSpriteTextures)
       if (ch.geometry && ch.userData.isClearance) ch.geometry.dispose();
       this.labels.remove(ch);
     }
+    trimSpriteTextures();
+    this.selLabel = null;
     // etykiety są w układzie mieszkania — w makiecie kompensujemy skalę, żeby były czytelne
     const k = this.dollhouse ? 0.35 / this.doll.scale : 1;
     const addLabel = (f, room, text, color, bg) => {
       const s = makeTextSprite(text, { color, bg });
       const w = roomToWorld(room, [f.x, f.z]);
       s.scale.multiplyScalar(k);
-      s.position.set(w[0], (f.y || 0) + f.h + 0.1 * k, w[1]);
+      s.userData.dy = 0.1 * k;
+      s.position.set(w[0], (f.y || 0) + f.h + s.userData.dy, w[1]);
       this.labels.add(s);
+      return s;
     };
     const s = this.sel();
-    if (s) addLabel(s.f, s.room, `${s.f.name}  ${cmTxt(s.f.w)}×${cmTxt(s.f.d)}×${cmTxt(s.f.h)}`, '#111111', 'rgba(255,212,0,0.95)');
+    if (s) this.selLabel = addLabel(s.f, s.room, `${s.f.name}  ${cmTxt(s.f.w)}×${cmTxt(s.f.d)}×${cmTxt(s.f.h)}`, '#111111', 'rgba(255,212,0,0.95)');
     // wolne miejsce wokół zaznaczonego mebla (linie + odległości), jak na PC
     if (s && !s.f.hidden) {
       const y = (s.f.y || 0) + Math.min(s.f.h, 0.3);

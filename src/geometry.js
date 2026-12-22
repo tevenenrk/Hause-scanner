@@ -396,6 +396,70 @@ export function removeVertex(outline, i) {
   return out;
 }
 
+/** Drzwi/okno na krawędzi `edge` tak, żeby ich środek został przy punkcie `center` (w obrębie ściany). */
+function placeOpening(outline, op, edge, center) {
+  const e = edgeOf(outline, edge);
+  op.edge = edge;
+  const t = projectT(center, e.a, e.b) * e.length - op.width / 2;
+  op.offset = Math.max(0, Math.min(Math.max(0, e.length - op.width), t));
+}
+
+function openingCenter(outline, op) {
+  const { p0, p1 } = openingSegment(outline, op);
+  return lerp2(p0, p1, 0.5);
+}
+
+/** Stan obrysu i otworów na początku przeciągania (dla reshapeRoom). */
+export function roomShape(room) {
+  return { outline: room.outline.map((p) => [p[0], p[1]]), openings: (room.openings || []).map((o) => ({ ...o })) };
+}
+
+/**
+ * Zmienia obrys pokoju (ta sama liczba narożników), a drzwi i okna zostawia w tym samym miejscu:
+ * odległość otworu liczy się od narożnika, więc bez tego przesunięcie jednej ściany ciągnęło
+ * za sobą drzwi i okna na sąsiedniej. `base` — stan sprzed zmiany (domyślnie bieżący).
+ */
+export function reshapeRoom(room, outline, base = roomShape(room)) {
+  for (const op of room.openings || []) {
+    const b = base.openings.find((o) => o.id === op.id);
+    if (!b) continue;
+    const k = b.edge % outline.length, n = outline.length;
+    const same = (i) => dist(base.outline[i], outline[i]) < 1e-9;
+    if (same(k) && same((k + 1) % n)) { op.offset = b.offset; continue; }
+    placeOpening(outline, op, k, openingCenter(base.outline, b));
+  }
+  room.outline = outline;
+}
+
+/** Dodaje narożnik w połowie ściany i (obok drzwi/okna, jeśli tam stoją); otwory trafiają na właściwą część. */
+export function splitRoomEdge(room, i) {
+  const old = room.outline;
+  const centers = (room.openings || []).map((o) => openingCenter(old, o));
+  const e = edgeOf(old, i);
+  const spans = (room.openings || []).filter((o) => o.edge === i).map((o) => [o.offset / e.length, (o.offset + o.width) / e.length]);
+  const cut = [0.5, ...spans.flat()]
+    .filter((t) => t > 0.05 && t < 0.95 && !spans.some(([a, b]) => t > a + 1e-9 && t < b - 1e-9))
+    .sort((a, b) => Math.abs(a - 0.5) - Math.abs(b - 0.5))[0] ?? 0.5;
+  room.outline = splitEdge(old, i, cut);
+  (room.openings || []).forEach((o, k) => {
+    if (o.edge > i) o.edge += 1;
+    else if (o.edge === i) placeOpening(room.outline, o, projectT(centers[k], e.a, e.b) > cut ? i + 1 : i, centers[k]);
+  });
+}
+
+/** Usuwa narożnik i; ściany i-1 oraz i łączą się w jedną, otwory zostają na swoich miejscach. */
+export function removeRoomVertex(room, i) {
+  const old = room.outline, n = old.length;
+  if (n <= 3) return;
+  const centers = (room.openings || []).map((o) => openingCenter(old, o));
+  room.outline = removeVertex(old, i);
+  const merged = i === 0 ? n - 2 : i - 1;
+  (room.openings || []).forEach((o, k) => {
+    if (o.edge === i || o.edge === (i - 1 + n) % n) placeOpening(room.outline, o, merged, centers[k]);
+    else if (o.edge > i) o.edge -= 1;
+  });
+}
+
 // ---------- analiza pomieszczenia ----------
 /**
  * Wylicza konflikty mebli w pomieszczeniu.

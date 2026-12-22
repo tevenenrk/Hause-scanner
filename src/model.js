@@ -60,6 +60,9 @@ export function createFurniture(props = {}) {
   if (props.display) f.display = props.display;
   if (props.fromScan) f.fromScan = true;
   if (props.fromModel) f.fromModel = true;
+  if (props.mount) f.mount = props.mount;
+  // z jakich brył powstał mebel (scalanie/rozdzielanie) — żeby meble z poprawionego modelu jechały dalej razem z nim
+  if (Array.isArray(props.refs) && props.refs.length) f.refs = props.refs.map((r) => ({ ...r }));
   if (f.shape === 'compound') {
     f.parts = (props.parts || []).map((p) => ({ ...p }));
     if (!f.parts.length) f.shape = 'box';
@@ -69,7 +72,7 @@ export function createFurniture(props = {}) {
 
 export function createOpening(props = {}) {
   const type = props.type || 'door';
-  return {
+  const op = {
     id: uid('op'),
     type,
     edge: props.edge ?? 0,
@@ -79,9 +82,28 @@ export function createOpening(props = {}) {
     sill: props.sill ?? (type === 'door' ? 0 : 0.85),
     swing: props.swing ?? (type === 'door' ? 'in' : 'none'),
   };
+  if (props.link) op.link = { ...props.link };
+  return op;
 }
 
 /** Kopia stanu pozycji z chwili skanu — pozwala wrócić do oryginału i pokazać „ducha”. */
+/** Kopia mebla obok oryginału (nie zabiera mebla z poprawionego modelu). */
+export function duplicateFurniture(room, f) {
+  const copy = { ...structuredClone(f), id: uid('f'), name: f.name + ' (kopia)', x: f.x + 0.3, z: f.z + 0.3, scanned: null };
+  delete copy.refs;
+  delete copy.fromModel;
+  room.furniture.push(copy);
+  return copy;
+}
+
+/** Pozycja i wymiary jak w skanie (razem z częściami mebla złożonego). */
+export function resetToScan(f) {
+  if (!f.scanned) return;
+  const { w, d, h, ...pose } = f.scanned;
+  for (const [k, v] of Object.entries({ w, d, h })) resizeFurniture(f, k, v);
+  Object.assign(f, pose);
+}
+
 export function snapshotScanned(f) {
   return { x: f.x, z: f.z, y: f.y, rot: f.rot, w: f.w, d: f.d, h: f.h };
 }
@@ -111,6 +133,20 @@ function partToRoom(p, from, to) {
   if (from === to) return { ...p };
   const [x, z] = worldToRoom(to, roomToWorld(from, [p.x, p.z]));
   return { ...p, x, z, rot: normalizeAngle(p.rot + (from.transform.rot || 0) - (to.transform.rot || 0)) };
+}
+
+/** Położenia brył źródłowych (i ich własnych źródeł) względem nowego mebla `frame` = {x, z, y, rot}. */
+function relativeRefs(f, pose, frame) {
+  const rel = (fid, p) => {
+    const [x, z] = worldToLocal(frame, p.x, p.z);
+    return { fid, x, z, y: (p.y || 0) - (frame.y || 0), rot: normalizeAngle((p.rot || 0) - (frame.rot || 0)) };
+  };
+  const out = [rel(f.id, pose)];
+  for (const r of f.refs || []) {
+    const [x, z] = localToWorld(pose, r.x, r.z);
+    out.push(rel(r.fid, { x, z, y: (pose.y || 0) + r.y, rot: (pose.rot || 0) + r.rot }));
+  }
+  return out;
 }
 
 /**
@@ -147,6 +183,10 @@ export function mergeFurniture(project, ids) {
     verified: items.some((it) => it.f.verified),
     notes: items.map((it) => it.f.notes).filter(Boolean).join('\n'),
     sourceLabel: items.map((it) => it.f.sourceLabel).filter(Boolean).join(' + ') || null,
+    photos: [...new Set(items.flatMap((it) => it.f.photos || []))],
+    link: items.map((it) => it.f.link).find(Boolean),
+    mount: main.mount,
+    refs: items.flatMap(({ room, f }) => relativeRefs(f, partToRoom({ x: f.x, z: f.z, y: f.y || 0, rot: f.rot || 0 }, room, target), { ...frame, y: y0 })),
   });
   merged.scanned = snapshotScanned(merged);
   for (const { room, f } of items) room.furniture = room.furniture.filter((x) => x.id !== f.id);
@@ -167,6 +207,8 @@ export function splitFurniture(project, id) {
     nf.scanned = snapshotScanned(nf);
     return nf;
   });
+  // zdjęcia, link, notatki i mebel z poprawionego modelu zostają przy pierwszej bryle
+  Object.assign(out[0], { photos: (f.photos || []).slice(), link: f.link || '', notes: f.notes || '', refs: relativeRefs(f, f, out[0]) });
   room.furniture = room.furniture.filter((x) => x.id !== id).concat(out);
   return out;
 }
@@ -265,7 +307,7 @@ export function addMedia(project, data, meta = {}) {
 
 /** Kamera = miejsce i kierunek, z którego zrobiono zdjęcie (układ mieszkania, metry). */
 export function createCamera(props = {}) {
-  return {
+  const cam = {
     id: uid('cam'),
     name: props.name || 'Zdjęcie',
     mediaId: props.mediaId || null,
@@ -275,16 +317,24 @@ export function createCamera(props = {}) {
     aspect: props.aspect || 4 / 3,
     notes: props.notes || '',
   };
+  if (props.source) cam.source = props.source;
+  return cam;
 }
 
-/** Usuwa zdjęcia, do których nic się już nie odwołuje (wszystkie wersje układu i kamery). */
-export function pruneMedia(project) {
-  if (!project.media) return 0;
+/** Id zdjęć, do których coś się odwołuje (wszystkie wersje układu i kamery). */
+function usedMedia(project) {
   const used = new Set();
   const scanF = (list) => (list || []).forEach((f) => (f.photos || []).forEach((id) => used.add(id)));
   project.rooms.forEach((r) => scanF(r.furniture));
   (project.variants || []).forEach((v) => Object.values(v.furniture || {}).forEach(scanF));
   (project.cameras || []).forEach((c) => c.mediaId && used.add(c.mediaId));
+  return used;
+}
+
+/** Usuwa nieużywane zdjęcia. Tylko przy otwieraniu projektu — wcześniej „Cofnij” nie miałoby czego przywrócić. */
+export function pruneMedia(project) {
+  if (!project.media) return 0;
+  const used = usedMedia(project);
   let n = 0;
   for (const id of Object.keys(project.media)) if (!used.has(id)) { delete project.media[id]; n++; }
   return n;
@@ -337,8 +387,58 @@ export function unlinkDoor(project, roomId, opId) {
   delete op.link;
 }
 
-export function touch(project) {
-  project.updatedAt = new Date().toISOString();
+/** Usuwa drzwi/okno i rozłącza drzwi po drugiej stronie. */
+export function removeOpening(project, roomId, opId) {
+  const room = project.rooms.find((r) => r.id === roomId);
+  if (!room) return;
+  unlinkDoor(project, roomId, opId);
+  room.openings = room.openings.filter((o) => o.id !== opId);
+}
+
+export function removeRoom(project, roomId) {
+  const room = project.rooms.find((r) => r.id === roomId);
+  if (!room) return;
+  for (const o of room.openings) unlinkDoor(project, roomId, o.id);
+  project.rooms = project.rooms.filter((r) => r !== room);
+}
+
+/** Skrajne współrzędne obrysów w układzie mieszkania. */
+function roomsBounds(rooms) {
+  const b = { minX: Infinity, minZ: Infinity, maxX: -Infinity, maxZ: -Infinity };
+  for (const r of rooms) for (const p of r.outline) {
+    const w = roomToWorld(r, p);
+    b.minX = Math.min(b.minX, w[0]); b.maxX = Math.max(b.maxX, w[0]);
+    b.minZ = Math.min(b.minZ, w[1]); b.maxZ = Math.max(b.maxZ, w[1]);
+  }
+  return b;
+}
+
+/**
+ * Dołącza pokoje z innego projektu (wynik projectFromJSON): z nowymi identyfikatorami (ten sam plik można
+ * dołączyć dwa razy), ze zdjęciami mebli i obok istniejących pokoi. Zwraca liczbę dołączonych.
+ */
+export function importRooms(project, src) {
+  const ids = new Map(), ops = new Map();
+  for (const r of src.rooms) { ids.set(r.id, uid('room')); for (const o of r.openings) ops.set(o.id, uid('op')); }
+  const cur = roomsBounds(project.rooms), add = roomsBounds(src.rooms);
+  const dx = isFinite(cur.maxX) ? cur.maxX + 0.5 - add.minX : 0, dz = isFinite(cur.minZ) ? cur.minZ - add.minZ : 0;
+  if (!project.media) project.media = {};
+  for (const r of src.rooms) {
+    r.id = ids.get(r.id);
+    r.transform = { ...r.transform, x: r.transform.x + dx, z: r.transform.z + dz };
+    for (const o of r.openings) {
+      o.id = ops.get(o.id);
+      if (o.link && ids.has(o.link.roomId) && ops.has(o.link.openingId)) o.link = { ...o.link, roomId: ids.get(o.link.roomId), openingId: ops.get(o.link.openingId) };
+      else delete o.link;
+    }
+    for (const f of r.furniture) {
+      f.id = uid('f');
+      delete f.refs;
+      for (const id of f.photos || []) if (src.media && src.media[id] && !project.media[id]) project.media[id] = src.media[id];
+    }
+    project.rooms.push(r);
+  }
+  return src.rooms.length;
 }
 
 // ---------- serializacja ----------
@@ -363,9 +463,12 @@ export function projectToJSON(project, { includeMesh = true } = {}) {
   if (includeMesh && project.models) {
     for (const [id, m] of Object.entries(project.models)) models[id] = { ...m, data: toBase64(ArrayBuffer.isView(m.data) ? m.data : new Uint8Array(m.data)) };
   }
+  const media = {};
+  if (project.media) for (const id of usedMedia(project)) if (project.media[id]) media[id] = project.media[id];
   return {
     format: 'hause-scanner',
     ...project,
+    media,
     models,
     rooms: project.rooms.map((r) => {
       const scan = { ...r.scan };
@@ -402,23 +505,40 @@ export function projectFromJSON(obj) {
 }
 
 // ---------- historia (cofnij / ponów) ----------
-// Migawki bez siatek skanu (są duże i nie zmieniają się podczas edycji).
+// Migawki bez dużych danych (siatki, zdjęcia, model GLB) i bez ustawień wyglądu — „Cofnij” dotyczy
+// mebli i ścian, a nie tego, czy ściany były akurat półprzezroczyste.
+const REF_LOOK = ['show', 'mr', 'model', 'cams'];
+
 function snapshot(project) {
-  return JSON.stringify(project, (k, v) => (k === 'mesh' || k === 'media' || k === 'models' ? undefined : v));
+  return JSON.stringify(project, function skip(k, v) {
+    if (k === 'mesh' || k === 'media' || k === 'models') return undefined;
+    if (this === project && (k === 'view' || k === 'updatedAt')) return undefined;
+    if (this === project.refModel && REF_LOOK.includes(k)) return undefined;
+    return v;
+  });
 }
 
 export class History {
   constructor(project, limit = 100) {
     this.limit = limit;
+    // duże dane spoza migawek — także te usunięte z projektu, żeby cofnięcie usunięcia je przywróciło
+    this.meshes = new Map();
+    this.models = new Map();
     this.reset(project);
   }
+  remember(project) {
+    for (const r of project.rooms) if (r.scan && r.scan.mesh) this.meshes.set(r.id, r.scan.mesh);
+    for (const [id, d] of Object.entries(project.models || {})) this.models.set(id, d);
+  }
   reset(project) {
+    this.remember(project);
     this.undoStack = [];
     this.redoStack = [];
     this.current = snapshot(project);
   }
   /** Wywołaj PO zmianie projektu. */
   commit(project) {
+    this.remember(project);
     const s = snapshot(project);
     if (s === this.current) return false;
     this.undoStack.push(this.current);
@@ -436,11 +556,16 @@ export class History {
     to.push(this.current);
     this.current = from.pop();
     const restored = JSON.parse(this.current);
-    // przywróć siatki skanu z bieżącego projektu
-    const meshes = new Map(project.rooms.map((r) => [r.id, r.scan && r.scan.mesh]));
-    for (const r of restored.rooms) if (meshes.get(r.id)) r.scan.mesh = meshes.get(r.id);
+    this.remember(project);
+    for (const r of restored.rooms) if (this.meshes.has(r.id)) r.scan.mesh = this.meshes.get(r.id);
     restored.media = project.media || {}; // zdjęcia nie są cofane (duże dane)
-    if (project.models) restored.models = project.models; // poprawiony model GLB też nie
+    if (project.view) restored.view = project.view;
+    restored.updatedAt = project.updatedAt;
+    const ref = restored.refModel;
+    if (ref) {
+      if (project.refModel) for (const k of REF_LOOK) if (project.refModel[k] !== undefined) ref[k] = project.refModel[k];
+      if (this.models.has(ref.modelId)) restored.models = { [ref.modelId]: this.models.get(ref.modelId) };
+    }
     return restored;
   }
 }

@@ -33,7 +33,9 @@ Bez instalacji i bez budowania. To statyczna strona: HTML, JS i dołączona loka
 - **korekta błędów skanu**: narożniki, długości ścian, przesuwanie ścian, drzwi i okna, wysokość, podgląd siatki 3D ze skanu,
 - wiele pokoi w jednym projekcie i układanie ich w mieszkanie; mebel przeciągnięty do innego pokoju zmienia przynależność,
 - **łączenie drzwi między pokojami**: w trybie „Ściany” zaznacz drzwi i wybierz „🔗 Połącz z drzwiami innego pokoju”, potem kliknij drzwi w drugim pokoju. Tamten pokój ustawi się po drugiej stronie ściany (grubość do ustawienia). Zbędne drzwi (np. otwarte skrzydło rozpoznane jako drugie drzwi) usuwasz przyciskiem „Usuń”,
-- miarka, cofnij i ponów, widok 3D i z góry, eksport **JSON** (projekt) oraz **GLB** (model 3D, np. do Blendera).
+- drzwi i okna zostają na swoim miejscu, gdy przesuwasz sąsiednie ściany, dzielisz ścianę albo usuwasz narożnik,
+- strzałki przesuwają zaznaczony mebel, pokój, narożnik albo drzwi/okno. „W górę” to zawsze w głąb ekranu, a seria naciśnięć to jeden krok cofania,
+- miarka (klik stawia punkt, przeciąganie obraca widok), cofnij i ponów, widok 3D i z góry, eksport **JSON** (projekt) oraz **GLB** (model 3D, np. do Blendera).
 
 **Menu w goglach**
 - Po wejściu („Edytuj w MR” albo „Makieta VR”) pojawia się **ekran startowy**. Wybierasz na nim **wersję układu mebli** (albo tworzysz nową jako kopię) i **tryb**: 🏠 *Jestem w mieszkaniu* (model na prawdziwych pokojach), 🧱 *Makieta* albo 🚶 *Spacer wirtualny*.
@@ -53,7 +55,7 @@ Bez instalacji i bez budowania. To statyczna strona: HTML, JS i dołączona loka
 - **zmiana wymiarów uchwytami**: zaznaczony mebel ma trzy kulki: czerwoną (szerokość), niebieską (głębokość) i zieloną (wysokość). Chwyć spustem i ciągnij, a przeciwległa ściana bryły zostaje w miejscu. Do tego przyciski ±1 / ±5 / ±10 cm,
 - **📏 Miarka**: dwa punkty spustem (mebel, ściana, podłoga, trójkąty skanu). W makiecie mierzy w prawdziwej skali,
 - **+ Nowa bryła**: prostopadłościan do budowania nowych elementów; bryły sklejasz „Scal z…” (suma brył),
-- **🚶 Spacer wirtualny**: także w MR. Chodzisz po makiecie jak w grach VR (lewa gałka: ruch, prawa: obrót o 30°, prawa do przodu: teleport). „Wróć do 1:1 w pokoju” ponownie nakłada model na prawdziwe mieszkanie,
+- **🚶 Spacer wirtualny**: także w MR. Chodzisz po makiecie jak w grach VR (lewa gałka: ruch, wciśnięta: szybciej, prawa: obrót o 30°, prawa do przodu: teleport). „Wróć do 1:1 w pokoju” ponownie nakłada model na prawdziwe mieszkanie,
 - **pełne parametry w goglach** („Więcej…”): kształt, wysokość nad podłogą, przesuwanie o 1 cm, kolor, „Jak w skanie”, potwierdzenie, rozdzielanie brył, wolne miejsce wokół (linie z odległościami), lista ukrytych mebli, wersje układu.
 
 **Zdjęcia z gogli**
@@ -70,7 +72,7 @@ Bez instalacji i bez budowania. To statyczna strona: HTML, JS i dołączona loka
 **✨ Poprawiony model z AI (GLB)**
 - model zrobiony przez AI z paczki (np. teksturowany `pokoj_2_model.glb`) wczytasz przez **Plik → Import: Poprawiony model (GLB)** albo kartę „✨ Poprawiony model” w panelu po prawej (gdy nic nie jest zaznaczone),
 - model musi leżeć w układzie z paczki (`scena.json`: metry, Y w górę, podłoga y = 0); jeśli jest przesunięty, popraw to polem „Przesunięcie modelu”,
-- meble z modelu (dzieci węzła `Meble`) same łączą się z bryłami projektu po położeniu i nazwie. Te, które nie mają pary (np. dywan, krzesełko), dostają nowe bryły. Bryła jest niewidoczna, a realistyczny mebel jedzie razem z nią, więc przesuwanie, wersje układu i kolizje działają tak jak dla brył. Parę zmienisz w panelu mebla („✨ Poprawiony model”),
+- meble z modelu (dzieci węzła `Meble`) same łączą się z bryłami projektu po położeniu i nazwie. Te, które nie mają pary (np. dywan, krzesełko), dostają nowe bryły. Bryła jest niewidoczna, a realistyczny mebel jedzie razem z nią, więc przesuwanie, wersje układu i kolizje działają tak jak dla brył. Po scaleniu brył ich meble z modelu jadą razem. Mebel dodany w aplikacji (bez odpowiednika w modelu) widać jako zwykłą bryłę. Parę zmienisz w panelu mebla („✨ Poprawiony model”),
 - widok: **model** / **model + krawędzie brył** / **same bryły**. Ściany od strony patrzącego i sufit chowają się same (przekrój jak w domku dla lalek). W trybach „Ściany” i „Pokoje” widać bryły,
 - w goglach model działa w **makiecie**, na **spacerze** (z sufitem i lampą) i **w mieszkaniu (MR 1:1)**: nakłada się na prawdziwy pokój tym samym wyrównaniem co bryły. Na ekranie startowym jest przełącznik „✨ Poprawiony model / ▢ Bryły”,
 - wygląd to dwa ustawienia (zakładka „Widok” w goglach, karta modelu na PC): **ściany, podłoga i sufit** oraz **meble**, każde pełne / półprzezroczyste / ukryte. Ponowne „Półprzezr.” zmienia stopień przezroczystości (40% → 70% → 15%). Ustawienia są osobne dla MR i dla makiety/spaceru,
@@ -107,7 +109,7 @@ Potem otwórz `http://localhost:8080`.
 5. Przesuwaj meble (trzymaj spust na meblu), obracaj gałką, a na koniec wybierz **Zapisz i wyjdź**.
 6. Kolejny pokój: przejdź do niego, zrób dla niego Space Setup i znowu **Skanuj pokój**. W edytorze, w trybie **Pokoje**, ułożysz pokoje względem siebie.
 
-**Grip** (przycisk chwytu) przywołuje panel przed oczy.
+**Grip** (przycisk chwytu) przywołuje panel przed oczy. **A / X** chowa panel i pokazuje go z powrotem, **B / Y** cofa ostatnią zmianę.
 
 ### Granica (strefa stacjonarna / całopokojowa)
 

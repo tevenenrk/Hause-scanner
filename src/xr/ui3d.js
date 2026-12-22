@@ -18,7 +18,8 @@ export class Panel3D {
     this.texture.colorSpace = THREE.SRGBColorSpace;
     // panel zawsze na wierzchu (bez testu głębi), rysowany po etykietach
     this.material = new THREE.MeshBasicMaterial({ map: this.texture, transparent: true, depthTest: false, depthWrite: false, side: THREE.DoubleSide });
-    this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), this.material);
+    // zaczepiony górną krawędzią: zmiana wysokości strony nie przesuwa zakładek i przycisków
+    this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1).translate(0, -0.5, 0), this.material);
     this.mesh.renderOrder = 100;
     this.mesh.userData.isPanel = true;
     this.page = { title: '', lines: [], rows: [] };
@@ -27,8 +28,11 @@ export class Panel3D {
     this.onAction = null;
   }
 
-  /** page = { title, lines: [string], rows: [[{ id, label, style?: 'primary'|'danger'|'active'|'muted', disabled? }]] } */
+  /** `top` — rząd zakładek nad tytułem (stałe miejsce), `notice` — krótki komunikat na dole. page = { top?, notice?, title, lines: [string], rows: [[{ id, label, style?: 'primary'|'danger'|'active'|'muted', disabled? }]] } */
   setPage(page) {
+    const key = JSON.stringify(page, (k, v) => (k === 'image' && v ? v.length : v));
+    if (key === this.pageKey) return; // bez zmian: nie rysuj i nie wysyłaj tekstury do GPU
+    this.pageKey = key;
     this.page = page;
     this.layout();
     this.draw();
@@ -40,7 +44,10 @@ export class Panel3D {
     ctx.font = '30px system-ui, sans-serif';
     for (const l of this.page.lines || []) lines.push(...this.wrap(l, PX_W - PAD * 2));
     this.wrapped = lines;
-    let y = PAD + (this.page.title ? 56 : 0) + lines.length * LINE_H + (lines.length ? GAP : 0);
+    const top = this.page.top || [];
+    this.topH = top.length ? ROW_H + GAP * 2 : 0;
+    this.noticeLines = this.page.notice ? this.wrap(this.page.notice, PX_W - PAD * 2 - 32) : [];
+    let y = PAD + this.topH + (this.page.title ? 56 : 0) + lines.length * LINE_H + (lines.length ? GAP : 0);
     // miniatura zdjęcia (page.image = data URL)
     this.imgBox = null;
     if (this.page.image) {
@@ -59,12 +66,15 @@ export class Panel3D {
       }
     }
     this.buttons = [];
-    for (const row of this.page.rows || []) {
+    const addRow = (row, ry) => {
       const n = row.length;
       const w = (PX_W - PAD * 2 - GAP * (n - 1)) / n;
-      row.forEach((b, i) => this.buttons.push({ ...b, x: PAD + i * (w + GAP), y, w, h: ROW_H }));
-      y += ROW_H + GAP;
-    }
+      row.forEach((b, i) => this.buttons.push({ ...b, x: PAD + i * (w + GAP), y: ry, w, h: ROW_H }));
+    };
+    if (top.length) addRow(top, PAD);
+    for (const row of this.page.rows || []) { addRow(row, y); y += ROW_H + GAP; }
+    this.noticeY = y;
+    if (this.noticeLines.length) y += this.noticeLines.length * LINE_H + 24 + GAP;
     const h = Math.max(160, Math.ceil(y + PAD - GAP));
     if (this.canvas.height !== h) {
       this.canvas.height = h;
@@ -98,7 +108,7 @@ export class Panel3D {
     ctx.lineWidth = 4;
     ctx.strokeStyle = 'rgba(255,255,255,0.15)';
     ctx.stroke();
-    let y = PAD;
+    let y = PAD + (this.topH || 0);
     if (this.page.title) {
       ctx.fillStyle = '#ffffff';
       ctx.font = 'bold 40px system-ui, sans-serif';
@@ -116,6 +126,13 @@ export class Panel3D {
       ctx.lineWidth = 3;
       ctx.strokeStyle = 'rgba(255,255,255,0.4)';
       ctx.strokeRect(b.x, b.y, b.w, b.h);
+    }
+    if (this.noticeLines && this.noticeLines.length) {
+      roundRect(ctx, PAD, this.noticeY, W - PAD * 2, this.noticeLines.length * LINE_H + 24, 14);
+      ctx.fillStyle = '#ffd400';
+      ctx.fill();
+      ctx.fillStyle = '#15191f';
+      this.noticeLines.forEach((l, i) => ctx.fillText(l, PAD + 16, this.noticeY + 15 + i * LINE_H));
     }
     for (const b of this.buttons) {
       const hover = b.id === this.hoverId && !b.disabled;
@@ -152,7 +169,11 @@ export class Panel3D {
       ctx.font = `${b.label.length > 16 ? 26 : 32}px system-ui, sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(b.label, b.x + b.w / 2, b.y + b.h / 2 + 1, b.w - 16);
+      const two = twoLines(ctx, b.label, b.w - 16);
+      if (two) {
+        ctx.font = '26px system-ui, sans-serif';
+        two.forEach((l, i) => ctx.fillText(fit(ctx, l, (b.w - 16) * 1.2), b.x + b.w / 2, b.y + b.h / 2 + (i ? 16 : -14), b.w - 16));
+      } else ctx.fillText(fit(ctx, b.label, (b.w - 16) * 1.3), b.x + b.w / 2, b.y + b.h / 2 + 1, b.w - 16);
       ctx.textAlign = 'left';
       ctx.globalAlpha = 1;
     }
@@ -182,6 +203,28 @@ export class Panel3D {
   }
 }
 
+/** Długi napis dzieli na dwa możliwie równe wiersze; null, gdy mieści się w jednym albo nie ma gdzie podzielić. */
+function twoLines(ctx, text, maxW) {
+  if (ctx.measureText(text).width <= maxW * 1.05) return null;
+  const words = text.split(' ');
+  let best = null;
+  for (let i = 1; i < words.length; i++) {
+    const l = [words.slice(0, i).join(' '), words.slice(i).join(' ')];
+    if (/^\S$/.test(l[0]) || /^[\d▸]+$/.test(l[1])) continue; // sama ikona albo liczba w osobnym wierszu
+    const w = Math.max(...l.map((s) => ctx.measureText(s).width));
+    if (!best || w < best.w) best = { l, w };
+  }
+  return best && best.l;
+}
+
+/** Skraca za długi napis (np. nazwę wersji) zamiast ściskać litery do nieczytelności. */
+function fit(ctx, text, maxW) {
+  if (ctx.measureText(text).width <= maxW) return text;
+  let t = text;
+  while (t.length > 1 && ctx.measureText(t + '…').width > maxW) t = t.slice(0, -1);
+  return t.trimEnd() + '…';
+}
+
 function isLight(hex) {
   const m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
   if (!m) return false;
@@ -200,8 +243,20 @@ function roundRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-/** Etykieta tekstowa (sprite) do pokazania nad meblem w MR. */
-export function makeTextSprite(text, { color = '#ffffff', bg = 'rgba(0,0,0,0.7)', height = 0.06 } = {}) {
+// Tekstury etykiet są współdzielone: przy przeciąganiu mebla te same napisy wracają co klatkę.
+const spriteTex = new Map();
+
+/** Zwalnia tekstury etykiet, gdy się ich nazbiera — wołać, gdy żadna etykieta nie jest na scenie. */
+export function trimSpriteTextures(max = 150) {
+  if (spriteTex.size <= max) return;
+  for (const t of spriteTex.values()) t.tex.dispose();
+  spriteTex.clear();
+}
+
+function spriteTexture(text, color, bg) {
+  const key = `${text}|${color}|${bg}`;
+  let t = spriteTex.get(key);
+  if (t) return t;
   const c = document.createElement('canvas');
   const ctx = c.getContext('2d');
   ctx.font = 'bold 48px system-ui, sans-serif';
@@ -217,6 +272,14 @@ export function makeTextSprite(text, { color = '#ffffff', bg = 'rgba(0,0,0,0.7)'
   ctx.fillText(text, 20, 38);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
+  t = { tex, w };
+  spriteTex.set(key, t);
+  return t;
+}
+
+/** Etykieta tekstowa (sprite) do pokazania nad meblem w MR. */
+export function makeTextSprite(text, { color = '#ffffff', bg = 'rgba(0,0,0,0.7)', height = 0.06 } = {}) {
+  const { tex, w } = spriteTexture(text, color, bg);
   const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
   s.scale.set(height * (w / 72), height, 1);
   s.renderOrder = 30;

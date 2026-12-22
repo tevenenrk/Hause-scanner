@@ -97,6 +97,11 @@ export class ApartmentView {
     this.pickables = [];
     const rm = this.refActive ? this.options.refModel : null;
     this.refRoot = rm ? rm.root : null;
+    if (rm) {
+      // przed budową brył: trzeba wiedzieć, które mają swój mebel w modelu
+      rm.setOffset((this.options.refSettings || {}).offset);
+      rm.sync(project, this.options.refSettings || {});
+    }
     for (const room of project.rooms) {
       const g = this.buildRoom(room);
       this.group.add(g);
@@ -106,20 +111,17 @@ export class ApartmentView {
       for (const cam of this.options.cameras) if (cam.id !== this.options.hiddenCameraId) this.group.add(this.buildCamera(cam));
     }
     if (rm) {
-      const st = this.options.refSettings || {};
-      rm.setOffset(st.offset);
       rm.blackout = !!this.options.refBlackout;
       rm.setLook(this.options.refLook || {});
-      rm.sync(project, st);
       this.group.add(rm.root);
       // klik w realistyczny mebel zaznacza jego bryłę
       for (const p of rm.pieceList) {
-        const b = rm.binding[p.key];
-        const hit = b && rm.byFid.get(b.fid) === p ? this.furnitureObjects.get(b.fid) : null;
+        const fid = rm.fidOf.get(p.key);
+        const hit = fid ? this.furnitureObjects.get(fid) : null;
         p.obj.traverse((o) => {
           if (!o.isMesh) return;
           if (hit && p.obj.visible) {
-            Object.assign(o.userData, { kind: 'furniture', id: b.fid, roomId: hit.userData.roomId });
+            Object.assign(o.userData, { kind: 'furniture', id: fid, roomId: hit.userData.roomId });
             this.pickables.push(o);
           } else if (o.userData.kind === 'furniture') {
             delete o.userData.kind;
@@ -387,12 +389,17 @@ export class ApartmentView {
     // wygląd: globalny (look) + własny mebla (f.display: 'transparent' | 'edges')
     const look = this.options.look;
     // z poprawionym modelem bryła jest niewidoczna (model: tylko zaznaczenie) albo ma same krawędzie (model + bryły)
-    const refMode = this.refActive ? this.options.refShow : null;
-    const style = refMode || f.display === 'edges' || (look && look.furnStyle === 'edges' && f.display !== 'transparent') ? 'edges' : 'solid';
-    let opacity = look ? look.furnOpacity : isMR ? 0.45 : 1;
+    // mebel dodany w aplikacji nie ma odpowiednika w modelu — zostaje zwykłą, widoczną bryłą
+    const rl = this.options.refLook || {};
+    const added = this.refActive && !f.scanned && !f.fromModel && !this.options.refModel.hasPiece(f.id) && rl.furn !== 'off';
+    const refMode = this.refActive && !added ? this.options.refShow : null;
+    const style = refMode || f.display === 'edges' || (look && !added && look.furnStyle === 'edges' && f.display !== 'transparent') ? 'edges' : 'solid';
+    let opacity = added ? (rl.furn === 'transparent' ? rl.furnOpacity : 1) : look ? look.furnOpacity : isMR ? 0.45 : 1;
     if (f.display === 'transparent') opacity = Math.min(opacity, 0.3);
     if (style === 'edges') opacity = 0;
     const mat = new THREE.MeshStandardMaterial({ color: new THREE.Color(f.color), roughness: 0.75, transparent: opacity < 1, opacity, depthWrite: opacity >= 1, colorWrite: opacity > 0 });
+    // przy modelu: czerń za oknami nie może zamalować tej bryły
+    if (added) Object.assign(mat, { depthWrite: opacity > 0, stencilWrite: true, stencilRef: 1, stencilFunc: THREE.AlwaysStencilFunc, stencilZPass: THREE.ReplaceStencilOp });
     const edgeBase = style === 'edges' ? new THREE.Color(f.color).offsetHSL(0, 0, 0.15).getHex() : 0x222222;
     const edgeMat = new THREE.LineBasicMaterial({ color: edgeBase, transparent: true, opacity: refMode === 'model' ? 0 : style === 'edges' || isMR ? 0.95 : 0.5, depthTest: !refMode });
     obj.userData.edgeBase = edgeBase;
@@ -408,13 +415,14 @@ export class ApartmentView {
       mesh.rotation.y = p.rot || 0;
       mesh.castShadow = !isMR && !refMode;
       mesh.receiveShadow = !isMR && !refMode;
+      if (added) mesh.renderOrder = 1.5; // po czerni za oknami, jak meble z modelu
       mesh.userData = { kind: 'furniture', id: f.id, roomId: room.id, ownMaterial: i === 0 };
       obj.add(mesh);
       const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo, 25), edgeMat);
       edges.position.copy(mesh.position);
       edges.rotation.copy(mesh.rotation);
       edges.userData = { ownMaterial: i === 0, role: 'edges' };
-      if (refMode) edges.renderOrder = 2; // nad czernią za oknami
+      if (this.refActive) edges.renderOrder = 2; // nad czernią za oknami
       obj.add(edges);
       obj.userData.meshes.push(mesh);
       this.pickables.push(mesh);
@@ -469,6 +477,13 @@ export class ApartmentView {
       if (obj.userData.label) obj.userData.label.element.classList.toggle('conflict', hard);
       if (obj.userData.label) obj.userData.label.element.classList.toggle('selected', sel);
     }
+  }
+
+  /** Same bryły mebli (bez szczegółowych siatek modelu) — tanie trafianie promieniem w każdej klatce. */
+  furnitureBoxes() {
+    const out = [];
+    for (const o of this.furnitureObjects.values()) out.push(...o.userData.meshes);
+    return out;
   }
 
   /** Lista obiektów do „trafiania” promieniem. */
