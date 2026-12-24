@@ -7,6 +7,7 @@ import { GLTFLoader } from 'three/addons/GLTFLoader.js';
 import { minAreaRect, furnitureOutline, roomToWorld, worldToRoom, pointInPolygon } from './geometry.js';
 import { uid } from './model.js';
 import { typeColor } from './labels.js';
+import { applyBakedLight } from './bakedLight.js';
 
 // ---------- dane w projekcie ----------
 /** Ustawienia poprawionego modelu (tworzy domyślne). */
@@ -49,7 +50,7 @@ const parsed = new Map(); // modelId -> Promise<THREE.Group>
 
 function parseGLB(id, buffer) {
   if (!parsed.has(id)) {
-    const p = new GLTFLoader().parseAsync(buffer, '').then((g) => g.scene);
+    const p = new GLTFLoader().parseAsync(buffer, '').then(async (g) => { await applyBakedLight(g, THREE); return g.scene; });
     p.catch(() => parsed.delete(id));
     parsed.set(id, p);
   }
@@ -259,6 +260,18 @@ export class RefModel {
       o.material = Array.isArray(o.material) ? o.material.map(swap) : swap(o.material);
     });
     return [...map.values()];
+  }
+
+  /**
+   * Miękkie krawędzie wycinanek (igły choinki, girlandy). W AR muszą być wyłączone: zapisują częściową
+   * przezroczystość i przez krawędzie prześwitywałby obraz z kamer.
+   */
+  setSoftCutouts(on) {
+    for (const m of [...this.roomMats, ...this.furnMats]) {
+      if (!(m.alphaTest > 0) || m.alphaToCoverage === !!on) continue;
+      m.alphaToCoverage = !!on;
+      m.needsUpdate = true;
+    }
   }
 
   /** Czerń za oknami i drzwiami zamiast obrazu z kamer (MR i spacer w AR). */

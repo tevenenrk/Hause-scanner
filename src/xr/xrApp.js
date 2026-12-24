@@ -127,7 +127,7 @@ export class XRApp {
 
   async onSessionStarted(session) {
     this.session = session;
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, stencil: true }); // stencil: czerń za oknami poprawionego modelu
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: !this.isVR, stencil: true }); // alpha: obraz z kamer w AR; stencil: czerń za oknami poprawionego modelu
     renderer.setPixelRatio(window.devicePixelRatio);
     renderer.setClearColor(0x000000, 0);
     renderer.xr.enabled = true;
@@ -140,6 +140,8 @@ export class XRApp {
       try { await session.requestReferenceSpace(t); this.refType = t; break; } catch (e) { /* następna */ }
     }
     renderer.xr.setReferenceSpaceType(this.refType);
+    // poprawiony model ma gotowe, wypalone światło (tani w rysowaniu) — można pozwolić sobie na ostrzejsze brzegi obrazu
+    if (hasRefModel(this.project)) renderer.xr.setFoveation(0.4);
     // Canvas musi być w DOM (emulator IWER rysuje go na swoim podglądzie); na Queście i tak przykrywa go sesja immersive.
     Object.assign(renderer.domElement.style, { position: 'fixed', inset: '0', width: '100%', height: '100%', zIndex: '50' });
     document.body.appendChild(renderer.domElement);
@@ -179,7 +181,12 @@ export class XRApp {
     this.root.add(this.view.group);
     this.refModel = null;
     if (hasRefModel(this.project)) {
-      loadRefModel(this.project).then((rm) => { if (this.ended) return; this.refModel = rm; this.refresh(); })
+      loadRefModel(this.project).then((rm) => {
+        if (this.ended) return;
+        if (rm) rm.setSoftCutouts(this.isVR);
+        this.refModel = rm;
+        this.refresh();
+      })
         .catch((e) => { console.error(e); this.message = 'Nie udało się wczytać poprawionego modelu: ' + e.message; this.updatePanel(); });
     }
     this.labels = new THREE.Group();
